@@ -1,0 +1,1237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Golden Dataset Sizing Framework</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet"/>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#F7F6F3;color:#1A1A1A;font-family:'IBM Plex Sans',-apple-system,sans-serif}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:#F0EFEC}
+::-webkit-scrollbar-thumb{background:#C8C5BF;border-radius:3px}
+button{font-family:inherit}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:6px;border-radius:3px;background:#D6D3CE;outline:none;cursor:pointer}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:16px;height:16px;border-radius:50%;background:#5B8DB8;border:2px solid #F7F6F3;cursor:pointer}
+input[type=range]::-moz-range-thumb{width:16px;height:16px;border-radius:50%;background:#5B8DB8;border:2px solid #F7F6F3;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useMemo, useCallback } = React;
+
+// ═══════════════════════════════════════════
+// CONSTANTS & DATA
+// ═══════════════════════════════════════════
+
+const PHASES = [
+  { key:"poc", label:"Proof of Concept", short:"PoC", color:"#5F5F5F",
+    purpose:"Validate feasibility, surface unknown unknowns, and discover the parameters that will drive sizing in later phases",
+    sizeGoal:"Minimum viable signal — enough to know if the approach works. Critically: the calculator's inputs (intent distribution, edge case taxonomy, IAA rates) are unknown at this stage — PoC exists to discover them.",
+    coverageStrategy:"Focus on 2-3 highest-impact task types only. Intentionally skip rare failure modes. Treat this as an experiment to learn the stratification parameters, not an exercise in coverage.",
+    rubricState:"Draft rubrics, expect significant revision. Gold labels are provisional. The rubric itself is an output of PoC, not an input.",
+    typicalStrata:"3–8", typicalPerStratum:"15–30", annotatorModel:"Internal SMEs do everything — speed over scale",
+    coldStart: true,
+    strataMultiplier: 0.15, perStratumBase: 0.3, annotatorMultiplier: 1.0 },
+  { key:"dev", label:"Development / Iteration", short:"Dev", color:"#7BA3C2",
+    purpose:"Systematic coverage expansion and rubric stabilization",
+    sizeGoal:"Enough coverage to measure each task type independently and iterate with statistical signal",
+    coverageStrategy:"Expand to all task types. Begin stratifying by intent clusters and complexity tiers.",
+    rubricState:"Rubrics through 1–2 calibration cycles. Design tier has signed off on criteria.",
+    typicalStrata:"15–40", typicalPerStratum:"30–80", annotatorModel:"Tiered: general annotators for execution, external experts for calibration, SMEs for adjudication",
+    strataMultiplier: 0.45, perStratumBase: 0.55, annotatorMultiplier: 1.5 },
+  { key:"preval", label:"Pre-Production Validation", short:"Pre-Prod", color:"#8B9DB5",
+    purpose:"Statistical confidence that the system meets acceptance criteria",
+    sizeGoal:"Full stratification grid populated to confidence targets. No gaps in coverage.",
+    coverageStrategy:"All strata populated. Edge cases and failure modes explicitly represented. Full failure mode coverage achieved.",
+    rubricState:"Stable rubrics with documented IAA baselines. Adjudication processes operational.",
+    typicalStrata:"40–100+", typicalPerStratum:"50–200", annotatorModel:"Full tiered operation. Adjudication rates empirically established.",
+    strataMultiplier: 0.85, perStratumBase: 0.85, annotatorMultiplier: 2.0 },
+  { key:"prod", label:"Production Monitoring", short:"Prod", color:"#7BAF8B",
+    purpose:"Detect performance degradation before users do",
+    sizeGoal:"Sampling-based — sized for drift detection sensitivity, not full coverage",
+    coverageStrategy:"Stratified sampling from production traffic. Over-sample high-risk strata.",
+    rubricState:"Mature rubrics. Monitoring for rubric drift alongside model drift.",
+    typicalStrata:"Sampling across all", typicalPerStratum:"10–40 per refresh cycle", annotatorModel:"Lightweight continuous annotation. SMEs review flagged anomalies only.",
+    strataMultiplier: 1.0, perStratumBase: 0.25, annotatorMultiplier: 1.2 },
+  { key:"regress", label:"Regression / Maintenance", short:"Regress", color:"#B8856C",
+    purpose:"Ensure fixes don't break what already works; absorb new failure modes; manage dataset composition through principled deprecation",
+    sizeGoal:"Monotonically growing baseline counterbalanced by three deprecation triggers — Feature Deprecation (retired), Model Invariance (dormant/reactivatable), and Redundancy Filtering (consolidated). Deprecation is event-driven and stratum-specific, never a blanket retention rate.",
+    coverageStrategy:"Accumulative. New regression cases added per release. Deprecation protocol governs removal: retired cases (feature removed), dormant cases (failure structurally eliminated, auto-reactivate on model change), consolidated cases (near-duplicates merged via embedding similarity).",
+    rubricState:"Living document. Major rubric updates trigger re-annotation of affected strata. Deprecation decisions require rubric-level sign-off. Dormant case reactivation triggers re-evaluation against current rubric.",
+    typicalStrata:"Grows with releases", typicalPerStratum:"Accumulated + new − deprecated", annotatorModel:"Mostly automated re-evaluation. Human review for new failure classes, deprecation decisions, and dormant reactivation.",
+    strataMultiplier: 1.0, perStratumBase: 0.15, annotatorMultiplier: 1.0 }
+];
+
+const DIMENSIONS = [
+  { key:"taskTypes", name:"Evaluation Task Types", icon:"◆",
+    desc:"The 12 task types from the Golden Dataset Development Framework — each is an independent evaluation surface requiring its own coverage.",
+    impact:"Primary stratification axis. Directly multiplies dataset size.",
+    interacts:"Crossed with complexity tiers and intent clusters to form the full stratification grid.",
+    color:"#5B8DB8" },
+  { key:"taskComplexity", name:"Task-Level Complexity (L / M / H)", icon:"◇",
+    desc:"Each task type operates at a complexity tier — Low (atomic, stateless, low branching), Medium (composed, short-horizon, moderate ambiguity), or High (orchestrated, long-horizon state, high variance). Complexity is a blended assessment of three axes: structural complexity (how many components interact), temporal complexity (how much state and dialogue history matters), and failure surface ambiguity (how many ways can this go wrong).",
+    impact:"The hidden multiplier within the multiplier. Two systems with the same number of task types can differ 3-5× in dataset requirements depending on their L/M/H distribution. High-tier tasks generate more strata (×2.2), need more samples per stratum (×1.7), require more annotators per item (3 vs. 1), and contribute more failure modes (7 vs. 2 per task type).",
+    interacts:"Directly determines the values derived from the Use Case Matrix in the calculator. Multi-agent handoffs are one source of High complexity but not the only one — long-horizon reasoning, conditional branching, and regulatory ambiguity all independently push tasks to H-tier.",
+    color:"#8B7EB8" },
+  { key:"costOfFailure", name:"Cost of Failure",icon:"◈",
+    desc:"Maps directly to statistical confidence requirements. A hallucination in a casual FAQ has different consequences than one in a compliance-regulated workflow.",
+    impact:"Determines confidence level and acceptable error margin per stratum — the two parameters that most directly control sample size.",
+    interacts:"Often correlated with governance constraints from the Development Framework. High cost-of-failure tasks tend to require restricted data and internal annotators.",
+    color:"#C4635F" },
+  { key:"inputDistribution", name:"Input Distribution & Edge Cases", icon:"▣",
+    desc:"The tension between core and failure mode coverage: high-frequency intents need proportional coverage for reliability measurement, while rare failure modes need minimum representation for safety.",
+    impact:"Creates a bimodal sizing pressure. Core strata are sized by proportional sampling; failure mode strata are sized by minimum-per-stratum floors.",
+    interacts:"Intent clusters from the Development Framework's Task #1 (Intent/Query Classification) are the natural grouping axis.",
+    color:"#C9A96E" },
+  { key:"strataDepth", name:"Stratification Depth", icon:"▦",
+    desc:"The hidden multiplier. Crossing task types × complexity tiers × intent clusters × failure modes can easily produce 100+ strata, each needing minimum samples.",
+    impact:"This is usually the dimension that makes stakeholders recalibrate expectations. The formula is multiplicative, not additive.",
+    interacts:"Governs the total number of cells in the evaluation grid. Every other dimension feeds into this.",
+    color:"#B8856C" },
+  { key:"iaaTargets", name:"Inter-Annotator Agreement", icon:"◉",
+    desc:"Lower agreement on a task type means more annotators per item to produce a reliable gold label. This is an effective dataset size multiplier hidden inside annotation cost.",
+    impact:"500 items × 3 annotators = 1,500 annotation units. The per-item annotator count is driven by task subjectivity and rubric maturity.",
+    interacts:"Directly informed by rubric design tier and calibration maturity from the Development Framework.",
+    color:"#6BA3A0" },
+  { key:"rubricMaturity", name:"Rubric Maturity", icon:"◎",
+    desc:"Early-phase rubrics are unstable, which means early golden data has a shorter shelf life. Investing heavily in dataset size before the rubric stabilizes wastes annotation budget.",
+    impact:"Acts as a discount factor on early-phase investment. The optimal strategy front-loads rubric iteration, not dataset volume.",
+    interacts:"The rubric lifecycle (Design → Pilot → Calibrate → Deploy → Monitor → Refine) from the Development Framework directly maps to investment timing.",
+    color:"#94A87C" },
+  { key:"regressionAccumulation", name:"Regression Accumulation", icon:"◐",
+    desc:"As the system evolves, every resolved edge case and previously-fixed failure mode becomes a permanent regression test. This component grows monotonically — counterbalanced by three specific deprecation triggers: Feature Deprecation (strata retired when capabilities are removed), Model Invariance (cases archived to dormant when failures are structurally eliminated, auto-reactivated on model change), and Redundancy Filtering (near-duplicate cases consolidated via embedding similarity).",
+    impact:"Often the largest component of a mature golden dataset. After 6-12 months, regression cases can exceed the original evaluation set. Principled deprecation through specific triggers prevents unbounded growth while maintaining safety — but deprecation is event-driven and stratum-specific, never a blanket annual retention rate.",
+    interacts:"Fed by the adjudication process — every adjudicated edge case is a candidate regression item. Deprecation decisions require the same tier of expertise that created the original case. Redundancy filtering interacts with stratification depth — similarity thresholds must be calibrated per task type.",
+    color:"#8B9DB5" },
+  { key:"driftDetection", name:"Drift Detection Sensitivity", icon:"◑",
+    desc:"In production, the question becomes: 'How quickly do I need to detect a 5% degradation in accuracy?' This is a statistical power question that drives sampling refresh rates.",
+    impact:"Determines ongoing annotation budget, not just initial dataset size. A tighter detection window requires more frequent, larger samples.",
+    interacts:"Production monitoring phase sizing is almost entirely driven by this dimension rather than coverage requirements.",
+    color:"#7BAF8B" },
+  { key:"sourceComplexity", name:"Data Source Complexity", icon:"◧",
+    desc:"Finding or constructing gold-standard input data is often harder than the annotation itself. A stratum that requires a specific PDF with a specific extraction ambiguity, or a multi-turn conversation exhibiting a particular failure mode, may take days to source — independent of how long annotation takes.",
+    impact:"Acts as a cost and timeline multiplier per stratum, not a dataset size multiplier. High-sourcing-difficulty strata may need dedicated data engineering effort or production traffic mining. This is frequently the dimension that blows up project timelines even when annotation capacity is available.",
+    interacts:"Strongly correlated with edge case strata — by definition, rare failure modes are rare in the wild and hard to construct synthetically. Also interacts with governance: restricted data environments make sourcing harder because you can't freely browse production logs.",
+    color:"#A69B8D" }
+];
+
+const COST_OF_FAILURE_LEVELS = [
+  { label:"Low", confidence:0.90, errorMargin:0.08, z:1.645, desc:"Informational, non-critical", color:"#7BAF8B" },
+  { label:"Medium", confidence:0.95, errorMargin:0.05, z:1.96, desc:"Customer-facing, reputational risk", color:"#C9A96E" },
+  { label:"High", confidence:0.95, errorMargin:0.03, z:1.96, desc:"Financial or compliance impact", color:"#C4635F" },
+  { label:"Critical", confidence:0.99, errorMargin:0.02, z:2.576, desc:"Regulated, legal liability", color:"#A34E4A" }
+];
+
+// Statistical helpers
+function sampleSizeForProportion(z, p, e) {
+  return Math.ceil((z * z * p * (1 - p)) / (e * e));
+}
+
+// ═══════════════════════════════════════════
+// SHARED STYLES
+// ═══════════════════════════════════════════
+
+const th = { padding:"14px 12px", textAlign:"left", fontSize:10, color:"#999999", fontWeight:600, letterSpacing:"0.08em", textTransform:"uppercase", borderBottom:"1px solid #D6D3CE" };
+const tdS = { padding:"12px", borderBottom:"1px solid #D6D3CE22", verticalAlign:"top" };
+const badge = (c) => ({ display:"inline-block", padding:"3px 10px", borderRadius:5, fontSize:11, fontWeight:600, background:c+"22", color:c, border:`1px solid ${c}33` });
+const card = (border) => ({ background:"#FFFFFF", borderRadius:12, padding:"18px 22px", border:`1px solid ${border || '#D6D3CE'}` });
+const sectionLabel = { fontSize:11, fontWeight:700, color:"#999999", letterSpacing:"0.08em", textTransform:"uppercase", marginBottom:16 };
+const bodyText = { fontSize:12, color:"#5F5F5F", lineHeight:1.65, margin:0 };
+
+// ═══════════════════════════════════════════
+// TAB 1: FRAMEWORK OVERVIEW
+// ═══════════════════════════════════════════
+
+function OverviewTab() {
+  return <div>
+    {/* Core equation */}
+    <div style={{...card("#5B8DB833"), marginBottom:24, textAlign:"center", padding:"32px 24px"}}>
+      <div style={{fontSize:10, fontWeight:700, color:"#999999", letterSpacing:"0.1em", textTransform:"uppercase", marginBottom:16}}>The Core Equation</div>
+      <div style={{display:"flex", alignItems:"center", justifyContent:"center", gap:12, flexWrap:"wrap", marginBottom:16}}>
+        {[
+          {label:"Total Dataset Size", color:"#1A1A1A", bg:"#E8E6E1"},
+          {label:"=", color:"#999999", bg:"transparent", noBorder:true},
+          {label:"Number of Strata", color:"#B8856C", bg:"#B8856C22"},
+          {label:"×", color:"#999999", bg:"transparent", noBorder:true},
+          {label:"Samples per Stratum", color:"#5B8DB8", bg:"#5B8DB822"},
+          {label:"×", color:"#999999", bg:"transparent", noBorder:true},
+          {label:"Annotators per Item", color:"#6BA3A0", bg:"#6BA3A022"}
+        ].map((item, i) => item.noBorder
+          ? <span key={i} style={{fontSize:18, fontWeight:300, color:item.color}}>{item.label}</span>
+          : <span key={i} style={{padding:"8px 16px", borderRadius:8, fontSize:14, fontWeight:600, color:item.color, background:item.bg, border:`1px solid ${item.color}33`}}>{item.label}</span>
+        )}
+      </div>
+      <p style={{fontSize:12, color:"#7A7A7A", lineHeight:1.6, maxWidth:700, margin:"0 auto"}}>
+        Dataset size isn't a single number to estimate — it's a function of independent multipliers. <span style={{color:"#3A3A3A"}}>Strata are the individual cells in the evaluation grid</span> — each unique combination of task type, complexity tier, and intent cluster that needs its own test cases. Core strata (the stratification grid) are sized by statistical confidence. Failure mode strata (the failure mode catalog) are sized by minimum detection floors. Both are multiplied by an annotation cost that varies by stratum type.
+      </p>
+    </div>
+
+    {/* Three multipliers breakdown */}
+    <div style={{display:"grid", gridTemplateColumns:"repeat(3,1fr)", gap:16, marginBottom:28}}>
+      {[
+        { title:"Number of Strata", color:"#B8856C", subtitle:"How many cells in the evaluation grid?",
+          drivers:["12 evaluation task types (from Development Framework)", "Agent complexity tiers", "Intent / query clusters", "Failure mode catalog (explicit failure mode strata)"],
+          insight:"This is the hidden cost multiplier. Core strata come from crossing task types × complexity tiers × intent clusters. Failure mode strata come from the failure mode catalog — each tracked failure mode is an independent stratum. Together they form the full evaluation grid." },
+        { title:"Samples per Stratum", color:"#5B8DB8", subtitle:"How many items per cell to achieve confidence?",
+          drivers:["Cost of failure → confidence level (core strata)", "Floor per failure mode (failure mode strata)", "Input distribution (core vs. failure modes)", "Phase-specific requirements"],
+          insight:"Core strata are driven by statistics: a 95% CI with ±5% error needs ~385 samples (max variance). Failure mode strata use a minimum floor (typically 3-12) to detect each failure class. This dual approach replaces a blanket 'edge case percentage' with an explicit, discussable coverage plan." },
+        { title:"Annotators per Item", color:"#6BA3A0", subtitle:"How many humans per gold label?",
+          drivers:["Task subjectivity level", "Inter-annotator agreement targets", "Rubric maturity", "Core vs. failure mode stratum ambiguity"],
+          insight:"Often invisible in sizing conversations. 3 annotators per item triples annotation cost without changing dataset 'size.' Failure mode strata require more annotators than core strata because they are inherently more ambiguous — a blended rate accounts for this." }
+      ].map((m, i) => <div key={i} style={{...card(m.color+"44")}}>
+        <div style={{fontSize:14, fontWeight:700, color:m.color, marginBottom:4}}>{m.title}</div>
+        <div style={{fontSize:11, color:"#5F5F5F", marginBottom:14}}>{m.subtitle}</div>
+        <div style={{marginBottom:14}}>
+          {m.drivers.map((d, di) => <div key={di} style={{fontSize:11, color:"#3A3A3A", lineHeight:1.6, display:"flex", gap:8, marginBottom:3}}>
+            <span style={{color:m.color, fontSize:8, marginTop:5}}>●</span>{d}
+          </div>)}
+        </div>
+        <div style={{padding:"10px 12px", borderRadius:8, background:m.color+"0a", border:`1px solid ${m.color}22`}}>
+          <p style={{fontSize:10, color:"#5F5F5F", lineHeight:1.55, margin:0, fontStyle:"italic"}}>{m.insight}</p>
+        </div>
+      </div>)}
+    </div>
+
+    {/* Key insight */}
+    <div style={{...card("#C9A96E33"), marginBottom:24}}>
+      <div style={{display:"flex", gap:14, alignItems:"flex-start"}}>
+        <div style={{fontSize:20, color:"#C9A96E", marginTop:2}}>⚡</div>
+        <div>
+          <div style={{fontSize:14, fontWeight:700, color:"#1A1A1A", marginBottom:6}}>The Sizing Paradox</div>
+          <p style={{...bodyText}}>Teams typically estimate dataset size by picking a single number ("we need about 1,000 test cases"). The actual requirement is determined by the interaction of dimensions that multiply against each other. A system with 8 task types, 3 complexity tiers, and 4 intent clusters already has 96 core strata. Add 15 tracked failure modes and you're at 111. At even 30 samples per core stratum and 5 per failure mode, that's 2,955 items. At 3 annotators per item, that's 8,865 annotation units.</p>
+          <p style={{...bodyText, marginTop:8}}>The framework's value is making this multiplication visible so teams can make informed tradeoffs about where to invest coverage and where to accept wider confidence intervals.</p>
+        </div>
+      </div>
+    </div>
+
+    {/* Statistical assumption note */}
+    <div style={{...card(), marginBottom:24, padding:"14px 22px"}}>
+      <div style={{display:"flex", gap:12, alignItems:"flex-start"}}>
+        <span style={{color:"#7A7A7A", fontSize:14, marginTop:2}}>📐</span>
+        <div>
+          <div style={{fontSize:12, fontWeight:700, color:"#5F5F5F", marginBottom:4}}>A Note on Statistical Assumptions</div>
+          <p style={{fontSize:11, color:"#7A7A7A", lineHeight:1.6, margin:0}}>The calculator uses a proportion-based formula (Z²·p·(1-p)/E²) assuming binary pass/fail evaluation and maximum variance (p=0.5). This is a deliberate simplification — many evaluation tasks use gradient rubrics (1-5 scales) where different statistical models apply, and GenAI failures often follow heavy-tailed distributions rather than normal ones. The formula produces conservative estimates (maximum variance = maximum sample size), which is appropriate for planning. Treat the outputs as defensible planning figures, not as precise statistical requirements.</p>
+        </div>
+      </div>
+    </div>
+
+    {/* How this connects to the Development Framework */}
+    <div style={{...card(), padding:"16px 22px"}}>
+      <div style={{fontSize:10, fontWeight:700, color:"#999999", letterSpacing:"0.08em", textTransform:"uppercase", marginBottom:12}}>Relationship to the Golden Dataset Development Framework</div>
+      <div style={{display:"grid", gridTemplateColumns:"repeat(2,1fr)", gap:12}}>
+        {[
+          { from:"12 Task Types", to:"Primary stratification axis", arrow:"→", color:"#5B8DB8" },
+          { from:"Governance Dimensions", to:"Which strata are expensive to populate & source", arrow:"→", color:"#C9A96E" },
+          { from:"Rubric Design/Execution Tiers", to:"Inter-annotator agreement expectations", arrow:"→", color:"#8B7EB8" },
+          { from:"Adjudication Rates by Complexity", to:"Annotation cost multiplier estimates", arrow:"→", color:"#B8856C" },
+          { from:"Edge Case & Failure Mode ID (Task 12)", to:"Data sourcing difficulty per stratum", arrow:"→", color:"#A69B8D" }
+        ].map((r, i) => <div key={i} style={{display:"flex", alignItems:"center", gap:10, padding:"10px 14px", borderRadius:8, background:"#F2F1EE", border:"1px solid #D6D3CE"}}>
+          <span style={{fontSize:11, fontWeight:600, color:r.color, minWidth:180}}>{r.from}</span>
+          <span style={{color:"#C0BDB7", fontSize:13}}>{r.arrow}</span>
+          <span style={{fontSize:11, color:"#5F5F5F"}}>{r.to}</span>
+        </div>)}
+      </div>
+    </div>
+  </div>;
+}
+
+// ═══════════════════════════════════════════
+// TAB 2: SIZING DIMENSIONS
+// ═══════════════════════════════════════════
+
+function DimensionsTab() {
+  const [expanded, setExpanded] = useState(null);
+  return <div>
+    <div style={{...card("#C0BDB7"), marginBottom:20, padding:"14px 22px"}}>
+      <p style={{...bodyText, fontStyle:"italic"}}>Ten dimensions drive golden dataset size. They don't contribute independently — they interact multiplicatively through the stratification grid. Click any dimension to see interaction details.</p>
+    </div>
+    <div style={{display:"flex", flexDirection:"column", gap:10}}>
+      {DIMENSIONS.map((dim, i) => {
+        const isExp = expanded === dim.key;
+        return <div key={dim.key} onClick={() => setExpanded(isExp ? null : dim.key)} style={{...card(isExp ? dim.color+"55" : "#D6D3CE"), cursor:"pointer", transition:"border-color 0.2s"}}>
+          <div style={{display:"flex", alignItems:"center", gap:14}}>
+            <div style={{width:40, height:40, borderRadius:10, background:dim.color+"18", display:"flex", alignItems:"center", justifyContent:"center", flexShrink:0}}>
+              <span style={{fontSize:18, color:dim.color}}>{dim.icon}</span>
+            </div>
+            <div style={{flex:1}}>
+              <div style={{display:"flex", alignItems:"center", gap:10, marginBottom:4}}>
+                <span style={{fontSize:10, fontWeight:700, color:dim.color, fontFamily:"'IBM Plex Mono',monospace"}}>{String(i+1).padStart(2,'0')}</span>
+                <span style={{fontSize:14, fontWeight:700, color:"#1A1A1A"}}>{dim.name}</span>
+              </div>
+              <p style={{fontSize:11, color:"#5F5F5F", lineHeight:1.55, margin:0}}>{dim.desc}</p>
+            </div>
+            <div style={{fontSize:14, color:"#999999", transform:isExp?"rotate(180deg)":"rotate(0)", transition:"transform 0.2s"}}>▾</div>
+          </div>
+          {isExp && <div style={{marginTop:16, paddingTop:16, borderTop:`1px solid ${dim.color}22`, display:"grid", gridTemplateColumns:"1fr 1fr", gap:14}}>
+            <div style={{padding:"12px 16px", borderRadius:8, background:"#F2F1EE"}}>
+              <div style={{fontSize:10, fontWeight:700, color:dim.color, letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:6}}>Impact on Sizing</div>
+              <p style={{fontSize:11, color:"#3A3A3A", lineHeight:1.55, margin:0}}>{dim.impact}</p>
+            </div>
+            <div style={{padding:"12px 16px", borderRadius:8, background:"#F2F1EE"}}>
+              <div style={{fontSize:10, fontWeight:700, color:"#7A7A7A", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:6}}>Interacts With</div>
+              <p style={{fontSize:11, color:"#3A3A3A", lineHeight:1.55, margin:0}}>{dim.interacts}</p>
+            </div>
+          </div>}
+        </div>;
+      })}
+    </div>
+  </div>;
+}
+
+// ═══════════════════════════════════════════
+// TAB 3: DEVELOPMENT PHASES
+// ═══════════════════════════════════════════
+
+function PhasesTab() {
+  const [selectedPhase, setSelectedPhase] = useState(0);
+  const phase = PHASES[selectedPhase];
+  return <div>
+    {/* Phase timeline */}
+    <div style={{display:"flex", gap:4, marginBottom:28, overflowX:"auto"}}>
+      {PHASES.map((p, i) => <div key={p.key} style={{flex:"1 0 0", position:"relative", cursor:"pointer"}} onClick={() => setSelectedPhase(i)}>
+        <div style={{background: selectedPhase===i ? "#FFFFFF" : "#F2F1EE", borderRadius:10, padding:"14px 12px", border:`1px solid ${selectedPhase===i ? p.color+"66" : "#D6D3CE"}`, textAlign:"center", minHeight:80, display:"flex", flexDirection:"column", justifyContent:"center"}}>
+          <div style={{fontSize:10, fontWeight:700, color:p.color, letterSpacing:"0.08em", textTransform:"uppercase", marginBottom:4}}>{p.short}</div>
+          <div style={{fontSize:11, fontWeight:600, color: selectedPhase===i ? "#1A1A1A" : "#8A8A8A"}}>{p.label}</div>
+        </div>
+        {i < PHASES.length - 1 && <div style={{position:"absolute", right:-5, top:"50%", transform:"translateY(-50%)", color:"#C0BDB7", fontSize:12, zIndex:1}}>→</div>}
+      </div>)}
+    </div>
+
+    {/* Selected phase detail */}
+    <div style={{...card(phase.color+"44"), marginBottom:20}}>
+      <div style={{display:"flex", alignItems:"center", gap:10, marginBottom:14}}>
+        <div style={{width:8, height:8, borderRadius:4, background:phase.color}} />
+        <h3 style={{fontSize:18, fontWeight:700, color:"#1A1A1A", margin:0}}>{phase.label}</h3>
+      </div>
+
+      <div style={{display:"grid", gridTemplateColumns:"1fr 1fr", gap:16, marginBottom:20}}>
+        <div>
+          <div style={{fontSize:10, fontWeight:700, color:phase.color, letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:6}}>Purpose</div>
+          <p style={{fontSize:12, color:"#3A3A3A", lineHeight:1.55, margin:0}}>{phase.purpose}</p>
+        </div>
+        <div>
+          <div style={{fontSize:10, fontWeight:700, color:phase.color, letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:6}}>Sizing Goal</div>
+          <p style={{fontSize:12, color:"#3A3A3A", lineHeight:1.55, margin:0}}>{phase.sizeGoal}</p>
+        </div>
+      </div>
+
+      <div style={{display:"grid", gridTemplateColumns:"1fr 1fr", gap:16, marginBottom:20}}>
+        <div>
+          <div style={{fontSize:10, fontWeight:700, color:"#7A7A7A", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:6}}>Coverage Strategy</div>
+          <p style={{fontSize:12, color:"#5F5F5F", lineHeight:1.55, margin:0}}>{phase.coverageStrategy}</p>
+        </div>
+        <div>
+          <div style={{fontSize:10, fontWeight:700, color:"#7A7A7A", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:6}}>Rubric State</div>
+          <p style={{fontSize:12, color:"#5F5F5F", lineHeight:1.55, margin:0}}>{phase.rubricState}</p>
+        </div>
+      </div>
+
+      <div style={{display:"grid", gridTemplateColumns:"1fr 1fr 1fr", gap:12}}>
+        <div style={{padding:"12px 14px", borderRadius:8, background:"#F2F1EE", textAlign:"center"}}>
+          <div style={{fontSize:10, color:"#7A7A7A", fontWeight:600, marginBottom:4}}>Typical Strata</div>
+          <div style={{fontSize:16, fontWeight:700, color:phase.color}}>{phase.typicalStrata}</div>
+        </div>
+        <div style={{padding:"12px 14px", borderRadius:8, background:"#F2F1EE", textAlign:"center"}}>
+          <div style={{fontSize:10, color:"#7A7A7A", fontWeight:600, marginBottom:4}}>Per Stratum</div>
+          <div style={{fontSize:16, fontWeight:700, color:phase.color}}>{phase.typicalPerStratum}</div>
+        </div>
+        <div style={{padding:"12px 14px", borderRadius:8, background:"#F2F1EE"}}>
+          <div style={{fontSize:10, color:"#7A7A7A", fontWeight:600, marginBottom:4}}>Annotator Model</div>
+          <div style={{fontSize:11, color:"#5F5F5F", lineHeight:1.45}}>{phase.annotatorModel}</div>
+        </div>
+      </div>
+    </div>
+
+    {/* PoC cold start warning */}
+    {phase.coldStart && <div style={{...card("#C9A96E33"), marginBottom:20}}>
+      <div style={{display:"flex", gap:14, alignItems:"flex-start"}}>
+        <div style={{fontSize:20, color:"#C9A96E", marginTop:2}}>⚠</div>
+        <div>
+          <div style={{fontSize:14, fontWeight:700, color:"#1A1A1A", marginBottom:6}}>The Cold Start Problem</div>
+          <p style={{...bodyText, marginBottom:8}}>The calculator's inputs — intent distribution, edge case taxonomy, IAA rates, even the number of relevant task types — are unknown at PoC. They are outputs of this phase, not inputs to it. Attempting to calculate PoC dataset size from first principles produces false precision.</p>
+          <p style={{...bodyText}}>The honest approach: size PoC for learning speed, not statistical coverage. Pick 2-3 high-impact task types, build 15-30 items per stratum with your best-guess strata, and use the results to discover the parameters that will drive sizing in Development and beyond. The PoC budget should be sized for rubric iteration cycles, not annotation volume.</p>
+        </div>
+      </div>
+    </div>}
+
+    {/* Regression Deprecation Protocol */}
+    {phase.key === "regress" && <div style={{marginBottom:20}}>
+      {/* Framing callout */}
+      <div style={{...card("#B8856C33"), marginBottom:16}}>
+        <div style={{display:"flex", gap:14, alignItems:"flex-start"}}>
+          <div style={{fontSize:20, color:"#B8856C", marginTop:2}}>◐</div>
+          <div>
+            <div style={{fontSize:14, fontWeight:700, color:"#1A1A1A", marginBottom:6}}>The Regression Set as a Managed Asset</div>
+            <p style={{...bodyText, marginBottom:8}}>The regression dataset is not a growing pile of data — it is a risk-weighted safety net whose composition changes with the system. New cases are added through production incidents and adjudication. Cases are removed only through a deliberate deprecation protocol tied to specific architectural or operational triggers — never through blanket retention rates or cost management exercises.</p>
+            <p style={{...bodyText}}>A blanket annual decay rate (e.g. "retain 85% per year") is the wrong abstraction. Systems evolve through punctuated events — model upgrades, architecture refactors, policy changes — not through gradual drift. Between those events, retention should be ~100%. During those events, it may be much lower for affected strata and unchanged for unaffected ones. Deprecation decisions must be event-driven and stratum-specific.</p>
+          </div>
+        </div>
+      </div>
+
+      {/* Three deprecation triggers */}
+      <div style={{...sectionLabel}}>Deprecation Protocol — Three Triggers</div>
+      <div style={{display:"grid", gridTemplateColumns:"repeat(3,1fr)", gap:14, marginBottom:16}}>
+        {[
+          { trigger:"Feature Deprecation", icon:"✕", color:"#C4635F", status:"Retired",
+            criteria:"A task type is removed, an agent is refactored out of the architecture, or an entire intent class is eliminated from the product scope.",
+            action:"Associated strata and all their cases are retired from the active regression set. Strata metadata is preserved for audit trail.",
+            review:"Product/architecture owner confirms the feature is permanently removed, not just disabled.",
+            risk:"Lowest risk — the evaluation surface no longer exists. Keeping these cases turns the dataset into a museum of dead features.",
+            example:"An agent that handled a specific document type is replaced by a unified extraction pipeline. All strata specific to the old agent's routing logic are retired." },
+          { trigger:"Model Invariance", icon:"◇", color:"#C9A96E", status:"Archived (Dormant)",
+            criteria:"A model upgrade or architecture change eliminates a failure class across all affected strata, verified over multiple evaluation cycles.",
+            action:"Cases are moved to a dormant archive — not deleted. They are automatically reactivated when the model version changes, the prompt template is updated, or traffic distribution shifts significantly.",
+            review:"Requires evidence across ≥2 consecutive evaluation cycles post-change. SME sign-off that the fix is architectural, not coincidental.",
+            risk:"Medium risk — models are stochastic. A failure mode that doesn't reproduce on the current version may reappear after fine-tuning or under different input distributions. Automatic reactivation on model change is the safety mechanism.",
+            example:"A hallucination pattern around date calculations is fixed by an architecture change adding structured date parsing. After 2 cycles with zero occurrences, cases move to dormant — but reactivate if the date parsing module changes." },
+          { trigger:"Redundancy Filtering", icon:"≈", color:"#8B7EB8", status:"Consolidated",
+            criteria:"Embedding-based similarity analysis identifies near-duplicate cases that test the same failure mode with cosmetic variation.",
+            action:"Cluster near-duplicates and retain only the most representative case per cluster (highest annotator disagreement or most boundary-testing). Consolidated cases link back to their cluster for provenance.",
+            review:"Automated similarity scoring with human review of proposed consolidations. Threshold for 'near-duplicate' must be calibrated per task type — stricter for high-cost-of-failure strata.",
+            risk:"Lowest structural risk but requires care — two cases that look similar may exercise different code paths. The similarity threshold should be conservative (err toward keeping both).",
+            example:"15 regression cases all test the same off-by-one extraction error on slightly different invoice formats. Embedding analysis clusters them; the 3 most architecturally diverse cases are retained, 12 are consolidated." }
+        ].map((t, i) => <div key={i} style={{...card(t.color+"33"), padding:"16px 18px"}}>
+          <div style={{display:"flex", alignItems:"center", gap:8, marginBottom:10}}>
+            <div style={{width:28, height:28, borderRadius:7, background:t.color+"22", display:"flex", alignItems:"center", justifyContent:"center"}}>
+              <span style={{fontSize:14, color:t.color}}>{t.icon}</span>
+            </div>
+            <div>
+              <div style={{fontSize:13, fontWeight:700, color:"#1A1A1A"}}>{t.trigger}</div>
+              <span style={{...badge(t.color), fontSize:9, padding:"1px 6px"}}>{t.status}</span>
+            </div>
+          </div>
+          <div style={{marginBottom:10}}>
+            <div style={{fontSize:10, fontWeight:700, color:t.color, letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:4}}>Trigger Criteria</div>
+            <p style={{fontSize:11, color:"#3A3A3A", lineHeight:1.5, margin:0}}>{t.criteria}</p>
+          </div>
+          <div style={{marginBottom:10}}>
+            <div style={{fontSize:10, fontWeight:700, color:"#7A7A7A", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:4}}>Action</div>
+            <p style={{fontSize:11, color:"#5F5F5F", lineHeight:1.5, margin:0}}>{t.action}</p>
+          </div>
+          <div style={{marginBottom:10}}>
+            <div style={{fontSize:10, fontWeight:700, color:"#7A7A7A", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:4}}>Review Process</div>
+            <p style={{fontSize:11, color:"#5F5F5F", lineHeight:1.5, margin:0}}>{t.review}</p>
+          </div>
+          <div style={{padding:"8px 10px", borderRadius:6, background:t.color+"0a", border:`1px solid ${t.color}15`}}>
+            <div style={{fontSize:10, fontWeight:700, color:"#7A7A7A", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:3}}>Risk Level</div>
+            <p style={{fontSize:10, color:"#5F5F5F", lineHeight:1.5, margin:0}}>{t.risk}</p>
+          </div>
+          <div style={{marginTop:10, padding:"8px 10px", borderRadius:6, background:"#F2F1EE"}}>
+            <div style={{fontSize:10, fontWeight:600, color:"#999999", marginBottom:3}}>Example</div>
+            <p style={{fontSize:10, color:"#7A7A7A", lineHeight:1.5, margin:0, fontStyle:"italic"}}>{t.example}</p>
+          </div>
+        </div>)}
+      </div>
+
+      {/* State transition diagram */}
+      <div style={{...card(), padding:"16px 22px"}}>
+        <div style={{...sectionLabel, marginBottom:12}}>Case Lifecycle States</div>
+        <div style={{display:"flex", gap:6, alignItems:"center", justifyContent:"center", flexWrap:"wrap"}}>
+          {[
+            { label:"Active", desc:"In regression suite, evaluated every cycle", color:"#7BAF8B" },
+            { label:"→", color:"#C0BDB7", isArrow:true },
+            { label:"Dormant", desc:"Archived, auto-reactivates on model/arch change", color:"#C9A96E" },
+            { label:"→", color:"#C0BDB7", isArrow:true },
+            { label:"Consolidated", desc:"Merged with cluster representative, linked for provenance", color:"#8B7EB8" },
+            { label:"→", color:"#C0BDB7", isArrow:true },
+            { label:"Retired", desc:"Feature removed, metadata preserved for audit", color:"#C4635F" }
+          ].map((s, i) => s.isArrow
+            ? <span key={i} style={{fontSize:16, color:s.color, padding:"0 4px"}}>→</span>
+            : <div key={i} style={{padding:"12px 16px", borderRadius:8, border:`1px solid ${s.color}44`, background:s.color+"0a", minWidth:140, textAlign:"center"}}>
+                <div style={{fontSize:12, fontWeight:700, color:s.color, marginBottom:4}}>{s.label}</div>
+                <div style={{fontSize:10, color:"#5F5F5F", lineHeight:1.4}}>{s.desc}</div>
+              </div>
+          )}
+        </div>
+        <p style={{fontSize:10, color:"#999999", textAlign:"center", marginTop:12, fontStyle:"italic"}}>Cases can move backward (Dormant → Active on model change). Retired is terminal. All transitions require documented justification.</p>
+      </div>
+    </div>}
+
+    {/* Phase comparison table */}
+    <div style={{...sectionLabel}}>Phase-by-Phase Comparison</div>
+    <div style={{overflowX:"auto"}}>
+      <table style={{width:"100%", borderCollapse:"separate", borderSpacing:0}}>
+        <thead><tr>
+          <th style={{...th, width:"16%"}}>Dimension</th>
+          {PHASES.map(p => <th key={p.key} style={{...th, textAlign:"center"}}><span style={{color:p.color}}>{p.short}</span></th>)}
+        </tr></thead>
+        <tbody>
+          {[
+            { dim:"Primary Goal", vals:["Feasibility signal","Coverage expansion","Statistical confidence","Drift detection","Regression safety"] },
+            { dim:"Strata Coverage", vals:["2–3 task types","All task types","Full grid","Sampled","Accumulated"] },
+            { dim:"Confidence Needed", vals:["Directional only","Per-task-type","Per-stratum","Detection power","Pass/fail gates"] },
+            { dim:"Edge Case Handling", vals:["Discover, don't cover","Begin cataloguing","Explicitly represented","Flag anomalies","Permanent + deprecation"] },
+            { dim:"Data Sourcing", vals:["Use whatever's available","Targeted collection begins","Full sourcing pipeline","Production traffic mining","Incident-driven addition"] },
+            { dim:"Rubric Investment", vals:["Draft & iterate fast","Stabilize + calibrate","Frozen for validation","Monitor for drift","Update per release"] },
+            { dim:"Dataset Shelf Life", vals:["Weeks","Months","6–12 months","Refreshed continuously","Permanent + growing"] }
+          ].map((row, ri) => <tr key={ri}>
+            <td style={{...tdS, fontSize:11, fontWeight:600, color:"#3A3A3A"}}>{row.dim}</td>
+            {row.vals.map((v, vi) => <td key={vi} style={{...tdS, fontSize:11, color:"#5F5F5F", textAlign:"center", borderLeft:"1px solid #D6D3CE22"}}>{v}</td>)}
+          </tr>)}
+        </tbody>
+      </table>
+    </div>
+
+    {/* Key insight per phase */}
+    <div style={{...card("#C0BDB7"), marginTop:20, padding:"14px 22px"}}>
+      <div style={{display:"flex", gap:12, alignItems:"flex-start"}}>
+        <span style={{color:"#C9A96E", fontSize:16, marginTop:2}}>⚡</span>
+        <p style={{...bodyText}}>
+          <span style={{fontWeight:700, color:"#1A1A1A"}}>The critical insight: </span>
+          Phases don't just differ in dataset size — they differ in what the dataset optimizes for. PoC optimizes for signal-to-noise ratio (small, curated, high-information). Development optimizes for coverage breadth. Pre-Production optimizes for statistical rigor. Production optimizes for detection latency. Regression optimizes for accumulated safety. Applying a single sizing methodology across all phases wastes budget in some and under-invests in others.
+        </p>
+      </div>
+    </div>
+  </div>;
+}
+
+// ═══════════════════════════════════════════
+// TASK TYPE DEFINITIONS & USE CASE MATRIX
+// ═══════════════════════════════════════════
+
+const TASK_TYPES = [
+  { key:"cdqa", short:"CD-QA", name:"Closed-Domain RAG" },
+  { key:"odqa", short:"OD-QA", name:"Open-Domain Factual" },
+  { key:"summ", short:"Summ", name:"Summarization" },
+  { key:"multidoc", short:"Multi-Doc", name:"Multi-Document Synthesis" },
+  { key:"extract", short:"Extract", name:"Extraction" },
+  { key:"canon", short:"Canon", name:"Canonicalization" },
+  { key:"code", short:"Code", name:"Code / Translation" },
+  { key:"classify", short:"Classify", name:"Classification" },
+  { key:"route", short:"Route", name:"Routing / Triage" },
+  { key:"tool", short:"Tool", name:"Tool Use" },
+  { key:"multistep", short:"Multi-Step", name:"Multi-Step Reasoning" },
+  { key:"safety", short:"Safety", name:"Safety / Guardrails" }
+];
+
+const TIER_COLORS = { H:"#C4635F", M:"#C9A96E", L:"#7BAF8B" };
+const TIER_LABELS = { H:"High", M:"Medium", L:"Low" };
+
+// Complexity multipliers per tier
+const STRATA_MULT = { L:1.0, M:1.5, H:2.2 };     // strata generated per task type
+const SAMPLE_MULT = { L:1.0, M:1.3, H:1.7 };      // samples needed per stratum
+const ANNOT_MULT  = { L:1, M:2, H:3 };             // annotators per item baseline
+const FM_MULT     = { L:2, M:4, H:7 };             // failure modes contributed per task type
+
+// 10 use cases × 12 task types. null = not present
+const USE_CASE_PROFILES = [
+  { key:"rag", label:"Enterprise RAG Assistant", icon:"📄", color:"#5B8DB8",
+    desc:"Policy retrieval, grounded Q&A, document-backed answers. Mostly stateless with multi-doc awareness.",
+    costLevel:1, intentClusters:5,
+    matrix:{ cdqa:"M", odqa:null, summ:"M", multidoc:"M", extract:null, canon:"L", code:null, classify:null, route:"M", tool:null, multistep:"M", safety:"H" }},
+  { key:"workflow", label:"Autonomous Workflow Agent", icon:"⚙️", color:"#8B7EB8",
+    desc:"Order fulfillment, multi-agent orchestration, API calls. Tool selection and parameterization errors dominate.",
+    costLevel:2, intentClusters:4,
+    matrix:{ cdqa:"M", odqa:null, summ:null, multidoc:null, extract:"M", canon:"H", code:null, classify:"M", route:"H", tool:"H", multistep:"H", safety:"H" }},
+  { key:"support", label:"Customer Support Assistant", icon:"💬", color:"#6BA3A0",
+    desc:"High-volume intent routing, FAQ resolution, escalation handling. High core volume concentration.",
+    costLevel:1, intentClusters:8,
+    matrix:{ cdqa:"M", odqa:"L", summ:"L", multidoc:null, extract:null, canon:"L", code:null, classify:"M", route:"M", tool:"L", multistep:"L", safety:"M" }},
+  { key:"compliance", label:"Compliance / Regulated Agent", icon:"🏛️", color:"#C4635F",
+    desc:"Policy enforcement, regulatory checking, audit-grade outputs. Internal annotators required.",
+    costLevel:3, intentClusters:4,
+    matrix:{ cdqa:"H", odqa:null, summ:"M", multidoc:"H", extract:"H", canon:"M", code:null, classify:"H", route:"M", tool:null, multistep:"H", safety:"H" }},
+  { key:"research", label:"Multi-Agent Research Assistant", icon:"🔬", color:"#A69B8D",
+    desc:"Search, synthesize, analyze across sources. Almost every task type at high complexity. The canonical '3× what you think' system.",
+    costLevel:2, intentClusters:6,
+    matrix:{ cdqa:"H", odqa:"H", summ:"H", multidoc:"H", extract:"M", canon:"M", code:"M", classify:"M", route:"H", tool:"H", multistep:"H", safety:"H" }},
+  { key:"codegen", label:"Code Generation Assistant", icon:"💻", color:"#94A87C",
+    desc:"Code writing, review, debugging, translation. Structured output with testable correctness criteria.",
+    costLevel:1, intentClusters:5,
+    matrix:{ cdqa:"L", odqa:null, summ:null, multidoc:null, extract:"L", canon:null, code:"H", classify:"L", route:"L", tool:"M", multistep:"H", safety:"M" }},
+  { key:"docproc", label:"Document Processing Pipeline", icon:"📋", color:"#C9A96E",
+    desc:"Invoice processing, form extraction, document classification. High volume, structured output, moderate complexity.",
+    costLevel:2, intentClusters:3,
+    matrix:{ cdqa:null, odqa:null, summ:"L", multidoc:"M", extract:"H", canon:"H", code:null, classify:"H", route:"M", tool:"M", multistep:"M", safety:"L" }},
+  { key:"sales", label:"Sales / CRM Agent", icon:"📊", color:"#B8856C",
+    desc:"Lead qualification, meeting prep, email drafting, CRM updates. Multi-system integration with relationship context.",
+    costLevel:1, intentClusters:5,
+    matrix:{ cdqa:"M", odqa:"L", summ:"M", multidoc:"L", extract:"M", canon:"M", code:null, classify:"M", route:"M", tool:"M", multistep:"M", safety:"M" }},
+  { key:"ithelpdesk", label:"IT Helpdesk Agent", icon:"🖥️", color:"#5F5F5F",
+    desc:"Ticket triage, troubleshooting guidance, system status checks. Mix of retrieval and diagnostic reasoning.",
+    costLevel:1, intentClusters:6,
+    matrix:{ cdqa:"M", odqa:"L", summ:null, multidoc:null, extract:"L", canon:"L", code:"L", classify:"M", route:"H", tool:"M", multistep:"M", safety:"L" }},
+  { key:"financial", label:"Financial Advisory Agent", icon:"💰", color:"#8B9DB5",
+    desc:"Portfolio analysis, market commentary, regulatory-aware recommendations. High stakes with compliance overlay.",
+    costLevel:3, intentClusters:4,
+    matrix:{ cdqa:"H", odqa:"M", summ:"H", multidoc:"H", extract:"M", canon:null, code:null, classify:"M", route:"M", tool:"M", multistep:"H", safety:"H" }}
+];
+
+// Derive calculator inputs from a use case profile's matrix
+function deriveFromMatrix(profile) {
+  const entries = Object.entries(profile.matrix).filter(([,v]) => v !== null);
+  const activeCount = entries.length;
+  const tiers = entries.map(([,v]) => v);
+  const hCount = tiers.filter(t => t === "H").length;
+  const mCount = tiers.filter(t => t === "M").length;
+  const lCount = tiers.filter(t => t === "L").length;
+
+  // Weighted complexity: how many effective tiers does this system span?
+  const avgComplexity = (hCount * 3 + mCount * 2 + lCount * 1) / activeCount;
+  const effectiveTiers = avgComplexity <= 1.5 ? 2 : avgComplexity <= 2.2 ? 3 : 4;
+
+  // Failure modes: H-complexity tasks contribute more failure modes
+  const failureModes = entries.reduce((sum, [,tier]) => sum + FM_MULT[tier], 0);
+
+  // Floor scales with overall complexity
+  const tailFloor = avgComplexity <= 1.5 ? 4 : avgComplexity <= 2.2 ? 6 : 10;
+
+  // Annotators: weighted by tier distribution
+  const weightedAnnotators = Math.round((hCount * 3 + mCount * 2 + lCount * 1) / activeCount * 10) / 10;
+  const annotatorsPerItem = Math.max(1, Math.min(5, Math.round(weightedAnnotators)));
+
+  // Edge annotator uplift: higher if more H-tier tasks
+  const hPct = hCount / activeCount;
+  const edgeAnnotatorUplift = hPct > 0.5 ? 2.0 : hPct > 0.25 ? 1.5 : 1.2;
+
+  return {
+    taskTypes: activeCount,
+    complexityTiers: effectiveTiers,
+    intentClusters: profile.intentClusters,
+    failureModes,
+    tailFloor,
+    costLevel: profile.costLevel,
+    annotatorsPerItem,
+    edgeAnnotatorUplift,
+    // Expose tier counts for display
+    hCount, mCount, lCount, avgComplexity: avgComplexity.toFixed(1)
+  };
+}
+
+// ═══════════════════════════════════════════
+// TAB 4: SIZE CALCULATOR
+// ═══════════════════════════════════════════
+
+function CalculatorTab() {
+  const [taskTypes, setTaskTypes] = useState(8);
+  const [complexityTiers, setComplexityTiers] = useState(3);
+  const [intentClusters, setIntentClusters] = useState(4);
+  const [failureModes, setFailureModes] = useState(15);
+  const [tailFloor, setTailFloor] = useState(5);
+  const [incidentReservePct, setIncidentReservePct] = useState(10);
+  const [costLevel, setCostLevel] = useState(1);
+  const [annotatorsPerItem, setAnnotatorsPerItem] = useState(2);
+  const [edgeAnnotatorUplift, setEdgeAnnotatorUplift] = useState(1.5);
+  const [selectedPhase, setSelectedPhase] = useState(2);
+  const [activeProfile, setActiveProfile] = useState(null);
+
+  const cost = COST_OF_FAILURE_LEVELS[costLevel];
+  const phase = PHASES[selectedPhase];
+
+  function applyProfile(p) {
+    const derived = deriveFromMatrix(p);
+    setTaskTypes(derived.taskTypes);
+    setComplexityTiers(derived.complexityTiers);
+    setIntentClusters(derived.intentClusters);
+    setFailureModes(derived.failureModes);
+    setTailFloor(derived.tailFloor);
+    setCostLevel(derived.costLevel);
+    setAnnotatorsPerItem(derived.annotatorsPerItem);
+    setEdgeAnnotatorUplift(derived.edgeAnnotatorUplift);
+    setActiveProfile(p.key);
+  }
+
+  const results = useMemo(() => {
+    const headStrata = taskTypes * complexityTiers * intentClusters;
+    const tailStrata = failureModes;
+    const rawStrata = headStrata + tailStrata;
+    const phaseStrata = Math.ceil(rawStrata * phase.strataMultiplier);
+    const phaseHeadStrata = Math.ceil(headStrata * phase.strataMultiplier);
+    const phaseTailStrata = Math.max(0, phaseStrata - phaseHeadStrata);
+
+    const baseSamplesPerStratum = sampleSizeForProportion(cost.z, 0.5, cost.errorMargin);
+    const phaseHeadSamples = Math.max(10, Math.ceil(baseSamplesPerStratum * phase.perStratumBase));
+    const phaseTailSamples = Math.max(tailFloor, Math.ceil(tailFloor * phase.perStratumBase * 2));
+
+    const headItems = phaseHeadStrata * phaseHeadSamples;
+    const tailItems = phaseTailStrata * phaseTailSamples;
+    const incidentReserve = (phase.key === "prod" || phase.key === "regress") ? Math.ceil((headItems + tailItems) * (incidentReservePct / 100)) : 0;
+    const totalItems = headItems + tailItems + incidentReserve;
+
+    const headAnnotationUnits = phaseHeadStrata * phaseHeadSamples * annotatorsPerItem * phase.annotatorMultiplier;
+    const tailAnnotationUnits = phaseTailStrata * phaseTailSamples * Math.ceil(annotatorsPerItem * edgeAnnotatorUplift) * phase.annotatorMultiplier;
+    const reserveAnnotationUnits = incidentReserve * Math.ceil(annotatorsPerItem * edgeAnnotatorUplift) * phase.annotatorMultiplier;
+    const totalAnnotationUnits = Math.ceil(headAnnotationUnits + tailAnnotationUnits + reserveAnnotationUnits);
+
+    return { headStrata, tailStrata, rawStrata, phaseStrata, phaseHeadStrata, phaseTailStrata, baseSamplesPerStratum, phaseHeadSamples, phaseTailSamples, headItems, tailItems, incidentReserve, totalItems, headAnnotationUnits:Math.ceil(headAnnotationUnits), tailAnnotationUnits:Math.ceil(tailAnnotationUnits), reserveAnnotationUnits:Math.ceil(reserveAnnotationUnits), totalAnnotationUnits };
+  }, [taskTypes, complexityTiers, intentClusters, failureModes, tailFloor, incidentReservePct, costLevel, annotatorsPerItem, edgeAnnotatorUplift, selectedPhase]);
+
+  const Slider = ({ label, value, onChange, min, max, step, display, color, sub }) => (
+    <div style={{marginBottom:18}}>
+      <div style={{display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:4}}>
+        <span style={{fontSize:12, fontWeight:600, color:"#3A3A3A"}}>{label}</span>
+        <span style={{fontSize:13, fontWeight:700, color:color||"#5B8DB8", fontFamily:"'IBM Plex Mono',monospace"}}>{display || value}</span>
+      </div>
+      {sub && <div style={{fontSize:10, color:"#999999", marginBottom:4}}>{sub}</div>}
+      <input type="range" min={min} max={max} step={step||1} value={value} onChange={e => { onChange(Number(e.target.value)); setActiveProfile(null); }} style={{accentColor:color||"#5B8DB8"}} />
+    </div>
+  );
+
+  const maxVal = results.totalAnnotationUnits;
+  const barData = [
+    { label:"Core coverage items", value:results.headItems, color:"#5B8DB8" },
+    { label:"Failure mode items", value:results.tailItems, color:"#B8856C" },
+    ...(results.incidentReserve > 0 ? [{ label:"Incident reserve", value:results.incidentReserve, color:"#C9A96E" }] : []),
+    { label:"Total dataset items", value:results.totalItems, color:"#8B9DB5" },
+    { label:"Total annotation units", value:results.totalAnnotationUnits, color:"#7BAF8B" }
+  ];
+
+  return <div>
+    {/* Use Case Profiles with Task Type × Complexity Matrix */}
+    <div style={{...card("#C0BDB7"), marginBottom:20, padding:"14px 22px"}}>
+      <div style={{display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12}}>
+        <div style={{...sectionLabel, marginBottom:0}}>Use Case Profiles</div>
+        <span style={{fontSize:10, color:"#999999", fontStyle:"italic"}}>Select a use case to load its task type × complexity profile</span>
+      </div>
+      <div style={{display:"grid", gridTemplateColumns:"repeat(5,1fr)", gap:8, marginBottom:12}}>
+        {USE_CASE_PROFILES.map(p => <div key={p.key} onClick={() => applyProfile(p)} style={{padding:"10px 10px", borderRadius:8, border:`1px solid ${activeProfile===p.key?p.color+"66":"#D6D3CE"}`, background:activeProfile===p.key?p.color+"0a":"#F2F1EE", cursor:"pointer", transition:"all 0.15s", textAlign:"center"}}>
+          <span style={{fontSize:14}}>{p.icon}</span>
+          <div style={{fontSize:10, fontWeight:700, color:activeProfile===p.key?p.color:"#3A3A3A", marginTop:4, lineHeight:1.3}}>{p.label}</div>
+        </div>)}
+      </div>
+
+      {/* Matrix display when a profile is selected */}
+      {activeProfile && (() => {
+        const p = USE_CASE_PROFILES.find(x => x.key === activeProfile);
+        if (!p) return null;
+        const derived = deriveFromMatrix(p);
+        return <div style={{marginTop:4}}>
+          <div style={{padding:"10px 0", marginBottom:10}}>
+            <div style={{display:"flex", alignItems:"center", gap:8, marginBottom:6}}>
+              <span style={{fontSize:16}}>{p.icon}</span>
+              <span style={{fontSize:14, fontWeight:700, color:p.color}}>{p.label}</span>
+              <span style={{fontSize:10, color:"#7A7A7A", marginLeft:4}}>{p.desc}</span>
+            </div>
+          </div>
+
+          {/* Task type × complexity grid */}
+          <div style={{overflowX:"auto", marginBottom:12}}>
+            <table style={{width:"100%", borderCollapse:"separate", borderSpacing:0}}>
+              <thead><tr>
+                {TASK_TYPES.map(t => <th key={t.key} style={{padding:"6px 4px", textAlign:"center", fontSize:9, color:"#999999", fontWeight:600, letterSpacing:"0.04em", textTransform:"uppercase", borderBottom:"1px solid #D6D3CE", whiteSpace:"nowrap"}}>{t.short}</th>)}
+              </tr></thead>
+              <tbody><tr>
+                {TASK_TYPES.map(t => {
+                  const tier = p.matrix[t.key];
+                  return <td key={t.key} style={{padding:"8px 4px", textAlign:"center", borderBottom:"1px solid #D6D3CE11"}}>
+                    {tier ? <span style={{display:"inline-block", width:28, height:22, lineHeight:"22px", borderRadius:4, fontSize:11, fontWeight:700, color:TIER_COLORS[tier], background:TIER_COLORS[tier]+"18", border:`1px solid ${TIER_COLORS[tier]}33`}}>{tier}</span>
+                    : <span style={{color:"#D6D3CE", fontSize:12}}>—</span>}
+                  </td>;
+                })}
+              </tr></tbody>
+            </table>
+          </div>
+
+          {/* Task type legend */}
+          <div style={{display:"flex", flexWrap:"wrap", gap:"4px 12px", marginBottom:12, padding:"8px 10px", borderRadius:6, background:"#F2F1EE"}}>
+            {TASK_TYPES.map(t => <div key={t.key} style={{display:"flex", alignItems:"center", gap:4}}>
+              <span style={{fontSize:9, fontWeight:700, color:"#999999", fontFamily:"'IBM Plex Mono',monospace"}}>{t.short}</span>
+              <span style={{fontSize:9, color:"#7A7A7A"}}>{t.name}</span>
+            </div>)}
+          </div>
+
+          {/* Derived values summary */}
+          <div style={{display:"grid", gridTemplateColumns:"repeat(4,1fr) 2fr", gap:8}}>
+            <div style={{padding:"8px", borderRadius:6, background:"#F2F1EE", textAlign:"center"}}>
+              <div style={{fontSize:9, color:"#999999", fontWeight:600}}>Active Tasks</div>
+              <div style={{fontSize:16, fontWeight:700, color:p.color, fontFamily:"'IBM Plex Mono',monospace"}}>{derived.taskTypes}</div>
+            </div>
+            <div style={{padding:"8px", borderRadius:6, background:"#F2F1EE", textAlign:"center"}}>
+              <div style={{fontSize:9, color:"#999999", fontWeight:600}}>Avg Complexity</div>
+              <div style={{fontSize:16, fontWeight:700, color:derived.avgComplexity >= 2.2 ? "#C4635F" : derived.avgComplexity >= 1.5 ? "#C9A96E" : "#7BAF8B", fontFamily:"'IBM Plex Mono',monospace"}}>{derived.avgComplexity}</div>
+            </div>
+            <div style={{padding:"8px", borderRadius:6, background:"#F2F1EE", textAlign:"center"}}>
+              <div style={{fontSize:9, color:"#999999", fontWeight:600}}>Failure Modes</div>
+              <div style={{fontSize:16, fontWeight:700, color:"#B8856C", fontFamily:"'IBM Plex Mono',monospace"}}>{derived.failureModes}</div>
+            </div>
+            <div style={{padding:"8px", borderRadius:6, background:"#F2F1EE", textAlign:"center"}}>
+              <div style={{fontSize:9, color:"#999999", fontWeight:600}}>Ann/Item</div>
+              <div style={{fontSize:16, fontWeight:700, color:"#6BA3A0", fontFamily:"'IBM Plex Mono',monospace"}}>{derived.annotatorsPerItem}</div>
+            </div>
+            <div style={{padding:"8px 12px", borderRadius:6, background:"#F2F1EE", display:"flex", alignItems:"center", gap:12}}>
+              <div style={{display:"flex", gap:6}}>
+                {[{t:"H",c:derived.hCount},{t:"M",c:derived.mCount},{t:"L",c:derived.lCount}].map(x => <div key={x.t} style={{display:"flex", alignItems:"center", gap:3}}>
+                  <span style={{width:14, height:14, borderRadius:3, background:TIER_COLORS[x.t]+"22", color:TIER_COLORS[x.t], fontSize:9, fontWeight:700, display:"flex", alignItems:"center", justifyContent:"center"}}>{x.t}</span>
+                  <span style={{fontSize:11, fontWeight:600, color:TIER_COLORS[x.t], fontFamily:"'IBM Plex Mono',monospace"}}>{x.c}</span>
+                </div>)}
+              </div>
+              <div style={{fontSize:10, color:"#7A7A7A", lineHeight:1.3}}>
+                {derived.hCount > derived.mCount + derived.lCount ? "Complexity-heavy — expect large datasets" :
+                 derived.lCount > derived.hCount + derived.mCount ? "Low-complexity dominant — leaner datasets" :
+                 "Balanced complexity mix"}
+              </div>
+            </div>
+          </div>
+        </div>;
+      })()}
+    </div>
+
+    <div style={{display:"flex", gap:24, flexWrap:"wrap"}}>
+    {/* Controls */}
+    <div style={{flex:"1 1 380px", minWidth:340}}>
+      <div style={{...card(), marginBottom:16}}>
+        <div style={{...sectionLabel, marginBottom:14}}>Core Coverage — Stratification Grid</div>
+        <Slider label="Evaluation Task Types" value={taskTypes} onChange={setTaskTypes} min={1} max={12} color="#5B8DB8" sub="From use case inventory" />
+        <Slider label="Complexity Tiers" value={complexityTiers} onChange={setComplexityTiers} min={1} max={4} color="#8B7EB8" sub="From architecture inventory" />
+        <Slider label="Intent Clusters" value={intentClusters} onChange={setIntentClusters} min={1} max={10} color="#C9A96E" sub="From intent clustering analysis" />
+      </div>
+
+      <div style={{...card(), marginBottom:16}}>
+        <div style={{...sectionLabel, marginBottom:14}}>Failure Mode Coverage — Catalog</div>
+        <Slider label="Failure Modes Tracked" value={failureModes} onChange={setFailureModes} min={3} max={50} color="#B8856C" sub="From failure mode taxonomy workshop" />
+        <Slider label="Floor per Failure Mode" value={tailFloor} onChange={setTailFloor} min={1} max={20} color="#C4635F" sub="Minimum samples to detect each failure class" />
+        {(phase.key === "prod" || phase.key === "regress") && <Slider label="Incident Reserve Budget" value={incidentReservePct} onChange={setIncidentReservePct} min={0} max={30} display={incidentReservePct+"%"} color="#C9A96E" sub="Budget for unpredicted failure modes in production" />}
+        <div style={{padding:"8px 12px", borderRadius:6, background:"#B8856C0a", border:"1px solid #B8856C22"}}>
+          <p style={{fontSize:10, color:"#5F5F5F", lineHeight:1.5, margin:0}}>Each failure mode becomes an independent stratum with a floor of {tailFloor} samples — the minimum to detect a binary pass/fail at directional confidence. This replaces a blanket edge case percentage with an explicit, discussable coverage plan.</p>
+        </div>
+      </div>
+
+      <div style={{...card(), marginBottom:16}}>
+        <div style={{...sectionLabel, marginBottom:14}}>Confidence & Annotation</div>
+        <div style={{fontSize:12, fontWeight:600, color:"#3A3A3A", marginBottom:10}}>Cost of Failure</div>
+        <div style={{display:"grid", gridTemplateColumns:"repeat(4,1fr)", gap:6, marginBottom:16}}>
+          {COST_OF_FAILURE_LEVELS.map((c, i) => <button key={i} onClick={() => { setCostLevel(i); setActiveProfile(null); }} style={{padding:"10px 8px", borderRadius:8, border:`1px solid ${costLevel===i?c.color+"88":"#D6D3CE"}`, background:costLevel===i?c.color+"15":"#F2F1EE", cursor:"pointer", textAlign:"center"}}>
+            <div style={{fontSize:12, fontWeight:700, color:costLevel===i?c.color:"#7A7A7A"}}>{c.label}</div>
+            <div style={{fontSize:9, color:"#7A7A7A", marginTop:2}}>{Math.round(c.confidence*100)}% ±{Math.round(c.errorMargin*100)}%</div>
+          </button>)}
+        </div>
+        <Slider label="Annotators per Item (Core)" value={annotatorsPerItem} onChange={setAnnotatorsPerItem} min={1} max={5} color="#6BA3A0" />
+        <Slider label="Failure Mode Annotator Uplift" value={edgeAnnotatorUplift} onChange={setEdgeAnnotatorUplift} min={1} max={2.5} step={0.1} display={edgeAnnotatorUplift+"×"} color="#C9A96E" />
+      </div>
+
+      <div style={{...card()}}>
+        <div style={{...sectionLabel, marginBottom:14}}>Development Phase</div>
+        <div style={{display:"flex", flexDirection:"column", gap:4}}>
+          {PHASES.map((p, i) => <button key={p.key} onClick={() => setSelectedPhase(i)} style={{padding:"8px 12px", borderRadius:6, border:`1px solid ${selectedPhase===i?p.color+"66":"#D6D3CE"}`, background:selectedPhase===i?p.color+"11":"#F2F1EE", color:selectedPhase===i?"#1A1A1A":"#8A8A8A", cursor:"pointer", textAlign:"left", fontSize:11, fontWeight:500}}>{p.label}</button>)}
+        </div>
+      </div>
+    </div>
+
+    {/* Results */}
+    <div style={{flex:"2 1 500px", minWidth:400}}>
+      {/* Big numbers */}
+      <div style={{display:"grid", gridTemplateColumns:"repeat(4,1fr)", gap:12, marginBottom:20}}>
+        {[
+          { label:"Phase-Adjusted Strata", value:results.phaseStrata.toLocaleString(), color:"#B8856C", sub:`${results.phaseHeadStrata} core + ${results.phaseTailStrata} failure mode` },
+          { label:"Core Samples/Stratum", value:results.phaseHeadSamples.toLocaleString(), color:"#5B8DB8", sub:`stat base: ${results.baseSamplesPerStratum}` },
+          { label:"Total Dataset Items", value:results.totalItems.toLocaleString(), color:"#8B9DB5", sub:results.incidentReserve > 0 ? `incl. ${results.incidentReserve} reserve` : "unique test cases" },
+          { label:"Annotation Units", value:results.totalAnnotationUnits.toLocaleString(), color:"#7BAF8B", sub:"human judgments" }
+        ].map((r, i) => <div key={i} style={{...card(r.color+"33"), textAlign:"center", padding:"16px 12px"}}>
+          <div style={{fontSize:10, color:"#7A7A7A", fontWeight:600, marginBottom:6}}>{r.label}</div>
+          <div style={{fontSize:24, fontWeight:700, color:r.color, fontFamily:"'IBM Plex Mono',monospace"}}>{r.value}</div>
+          <div style={{fontSize:10, color:"#999999", marginTop:4}}>{r.sub}</div>
+        </div>)}
+      </div>
+
+      {/* Calculation trace */}
+      <div style={{...card(), marginBottom:20}}>
+        <div style={{...sectionLabel, marginBottom:14}}>Calculation Trace</div>
+        <div style={{display:"flex", flexDirection:"column", gap:8}}>
+          <div style={{fontSize:10, fontWeight:700, color:"#5B8DB8", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:2}}>Core Coverage (Stratification Grid)</div>
+          <div style={{display:"flex", alignItems:"center", gap:8, fontSize:12}}>
+            <span style={{color:"#7A7A7A", minWidth:240}}>Base core strata (tasks × tiers × intents):</span>
+            <span style={{color:"#1A1A1A", fontFamily:"'IBM Plex Mono',monospace", fontWeight:600}}>{taskTypes} × {complexityTiers} × {intentClusters} = {results.headStrata}</span>
+          </div>
+          <div style={{display:"flex", alignItems:"center", gap:8, fontSize:12}}>
+            <span style={{color:"#7A7A7A", minWidth:240}}>× Phase coverage ({phase.short}: {Math.round(phase.strataMultiplier*100)}%):</span>
+            <span style={{color:"#5B8DB8", fontFamily:"'IBM Plex Mono',monospace", fontWeight:600}}>{results.phaseHeadStrata} active core strata</span>
+          </div>
+          <div style={{display:"flex", alignItems:"center", gap:8, fontSize:12}}>
+            <span style={{color:"#7A7A7A", minWidth:240}}>Statistical samples (Z²·p·(1-p)/E²) × phase:</span>
+            <span style={{color:"#5B8DB8", fontFamily:"'IBM Plex Mono',monospace", fontWeight:600}}>{results.phaseHeadSamples} per stratum → {results.headItems.toLocaleString()} items</span>
+          </div>
+
+          <div style={{height:1, background:"#D6D3CE", margin:"4px 0"}} />
+          <div style={{fontSize:10, fontWeight:700, color:"#B8856C", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:2}}>Failure Mode Coverage (Catalog)</div>
+          <div style={{display:"flex", alignItems:"center", gap:8, fontSize:12}}>
+            <span style={{color:"#7A7A7A", minWidth:240}}>Failure modes tracked:</span>
+            <span style={{color:"#1A1A1A", fontFamily:"'IBM Plex Mono',monospace", fontWeight:600}}>{failureModes} modes</span>
+          </div>
+          <div style={{display:"flex", alignItems:"center", gap:8, fontSize:12}}>
+            <span style={{color:"#7A7A7A", minWidth:240}}>× Phase coverage ({phase.short}: {Math.round(phase.strataMultiplier*100)}%):</span>
+            <span style={{color:"#B8856C", fontFamily:"'IBM Plex Mono',monospace", fontWeight:600}}>{results.phaseTailStrata} active failure mode strata</span>
+          </div>
+          <div style={{display:"flex", alignItems:"center", gap:8, fontSize:12}}>
+            <span style={{color:"#7A7A7A", minWidth:240}}>Floor ({tailFloor}/mode) × phase depth:</span>
+            <span style={{color:"#B8856C", fontFamily:"'IBM Plex Mono',monospace", fontWeight:600}}>{results.phaseTailSamples} per mode → {results.tailItems.toLocaleString()} items</span>
+          </div>
+
+          {results.incidentReserve > 0 && <><div style={{height:1, background:"#D6D3CE", margin:"4px 0"}} />
+          <div style={{fontSize:10, fontWeight:700, color:"#C9A96E", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:2}}>Incident Reserve</div>
+          <div style={{display:"flex", alignItems:"center", gap:8, fontSize:12}}>
+            <span style={{color:"#7A7A7A", minWidth:240}}>{incidentReservePct}% of (core + failure mode) items:</span>
+            <span style={{color:"#C9A96E", fontFamily:"'IBM Plex Mono',monospace", fontWeight:600}}>+ {results.incidentReserve.toLocaleString()} reserve items</span>
+          </div></>}
+
+          <div style={{height:1, background:"#D6D3CE", margin:"4px 0"}} />
+          <div style={{fontSize:10, fontWeight:700, color:"#7BAF8B", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:2}}>Annotation Units</div>
+          <div style={{display:"flex", alignItems:"center", gap:8, fontSize:12}}>
+            <span style={{color:"#7A7A7A", minWidth:240}}>Core ({results.phaseHeadStrata} strata × {annotatorsPerItem} ann × {phase.annotatorMultiplier}× adj):</span>
+            <span style={{color:"#6BA3A0", fontFamily:"'IBM Plex Mono',monospace", fontWeight:600}}>{results.headAnnotationUnits.toLocaleString()}</span>
+          </div>
+          <div style={{display:"flex", alignItems:"center", gap:8, fontSize:12}}>
+            <span style={{color:"#7A7A7A", minWidth:240}}>Failure modes ({results.phaseTailStrata} strata × {Math.ceil(annotatorsPerItem * edgeAnnotatorUplift)} ann × {phase.annotatorMultiplier}× adj):</span>
+            <span style={{color:"#C9A96E", fontFamily:"'IBM Plex Mono',monospace", fontWeight:600}}>{results.tailAnnotationUnits.toLocaleString()}</span>
+          </div>
+          {results.reserveAnnotationUnits > 0 && <div style={{display:"flex", alignItems:"center", gap:8, fontSize:12}}>
+            <span style={{color:"#7A7A7A", minWidth:240}}>Reserve ({results.incidentReserve} items × {Math.ceil(annotatorsPerItem * edgeAnnotatorUplift)} ann):</span>
+            <span style={{color:"#C9A96E", fontFamily:"'IBM Plex Mono',monospace", fontWeight:600}}>{results.reserveAnnotationUnits.toLocaleString()}</span>
+          </div>}
+          <div style={{display:"flex", alignItems:"center", gap:8, fontSize:12, fontWeight:700}}>
+            <span style={{color:"#5F5F5F", minWidth:240}}>Total annotation units:</span>
+            <span style={{color:"#7BAF8B", fontFamily:"'IBM Plex Mono',monospace"}}>{results.totalAnnotationUnits.toLocaleString()}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Visual bar chart */}
+      <div style={{...card()}}>
+        <div style={{...sectionLabel, marginBottom:14}}>Visual Scale</div>
+        <div style={{display:"flex", flexDirection:"column", gap:12}}>
+          {barData.map((b, i) => {
+            const pct = Math.max(3, (b.value / maxVal) * 100);
+            return <div key={i}>
+              <div style={{display:"flex", justifyContent:"space-between", marginBottom:4}}>
+                <span style={{fontSize:11, color:"#5F5F5F"}}>{b.label}</span>
+                <span style={{fontSize:12, fontWeight:700, color:b.color, fontFamily:"'IBM Plex Mono',monospace"}}>{b.value.toLocaleString()}</span>
+              </div>
+              <div style={{height:10, borderRadius:5, background:"#D6D3CE", overflow:"hidden"}}>
+                <div style={{height:"100%", borderRadius:5, background:b.color, width:pct+"%", transition:"width 0.3s"}} />
+              </div>
+            </div>;
+          })}
+        </div>
+      </div>
+    </div>
+  </div>
+  </div>;
+}
+
+// ═══════════════════════════════════════════
+// TAB 5: PHASE PLANNER
+// ═══════════════════════════════════════════
+
+function PlannerTab() {
+  const [taskTypes, setTaskTypes] = useState(8);
+  const [complexityTiers, setComplexityTiers] = useState(3);
+  const [intentClusters, setIntentClusters] = useState(4);
+  const [failureModes, setFailureModes] = useState(15);
+  const [tailFloor, setTailFloor] = useState(5);
+  const [costLevel, setCostLevel] = useState(1);
+  const [annotatorsPerItem, setAnnotatorsPerItem] = useState(2);
+  const [edgeAnnotatorUplift, setEdgeAnnotatorUplift] = useState(1.5);
+
+  const cost = COST_OF_FAILURE_LEVELS[costLevel];
+  const headStrata = taskTypes * complexityTiers * intentClusters;
+  const rawStrata = headStrata + failureModes;
+  const baseSamplesPerStratum = sampleSizeForProportion(cost.z, 0.5, cost.errorMargin);
+
+  const phaseData = PHASES.map(phase => {
+    const strata = Math.max(3, Math.ceil(rawStrata * phase.strataMultiplier));
+    const phHead = Math.max(1, Math.ceil(headStrata * phase.strataMultiplier));
+    const phTail = Math.max(0, strata - phHead);
+    const headSamples = Math.max(10, Math.ceil(baseSamplesPerStratum * phase.perStratumBase));
+    const tailSamples = Math.max(tailFloor, Math.ceil(tailFloor * phase.perStratumBase * 2));
+    const items = phHead * headSamples + phTail * tailSamples;
+    const headUnits = phHead * headSamples * annotatorsPerItem * phase.annotatorMultiplier;
+    const tailUnits = phTail * tailSamples * Math.ceil(annotatorsPerItem * edgeAnnotatorUplift) * phase.annotatorMultiplier;
+    const units = Math.ceil(headUnits + tailUnits);
+    return { ...phase, strata, phHead, phTail, headSamples, tailSamples, items, units };
+  });
+
+  const maxUnits = Math.max(...phaseData.map(p => p.units));
+
+  return <div>
+    <div style={{...card("#C0BDB7"), marginBottom:20, padding:"14px 22px"}}>
+      <p style={{...bodyText, fontStyle:"italic"}}>Configure your system parameters once, then see how dataset requirements evolve across all five phases. This reveals where investment concentrates and where you can be lean.</p>
+    </div>
+
+    {/* Compact controls */}
+    <div style={{display:"grid", gridTemplateColumns:"repeat(4,1fr)", gap:12, marginBottom:12}}>
+      {[
+        { label:"Task Types", value:taskTypes, set:setTaskTypes, min:1, max:12, color:"#5B8DB8" },
+        { label:"Complexity Tiers", value:complexityTiers, set:setComplexityTiers, min:1, max:4, color:"#8B7EB8" },
+        { label:"Intent Clusters", value:intentClusters, set:setIntentClusters, min:1, max:10, color:"#C9A96E" },
+        { label:"Annotators/Item", value:annotatorsPerItem, set:setAnnotatorsPerItem, min:1, max:5, color:"#6BA3A0" },
+      ].map((s, i) => <div key={i} style={{...card(), padding:"12px 14px"}}>
+        <div style={{fontSize:10, color:"#7A7A7A", fontWeight:600, marginBottom:4}}>{s.label}</div>
+        <div style={{display:"flex", alignItems:"center", gap:8}}>
+          <input type="range" min={s.min} max={s.max} step={s.step||1} value={s.value} onChange={e => s.set(Number(e.target.value))} style={{flex:1, accentColor:s.color}} />
+          <span style={{fontSize:14, fontWeight:700, color:s.color, fontFamily:"'IBM Plex Mono',monospace", minWidth:28, textAlign:"right"}}>{s.display || s.value}</span>
+        </div>
+      </div>)}
+    </div>
+    <div style={{display:"grid", gridTemplateColumns:"repeat(4,1fr)", gap:12, marginBottom:24}}>
+      {[
+        { label:"Failure Modes", value:failureModes, set:setFailureModes, min:3, max:50, color:"#B8856C" },
+        { label:"Floor/FM Mode", value:tailFloor, set:setTailFloor, min:1, max:20, color:"#C4635F" },
+        { label:"FM Ann. Uplift", value:edgeAnnotatorUplift, set:setEdgeAnnotatorUplift, min:1, max:2.5, color:"#C9A96E", step:0.1, display:edgeAnnotatorUplift+"×" },
+      ].map((s, i) => <div key={i} style={{...card(), padding:"12px 14px"}}>
+        <div style={{fontSize:10, color:"#7A7A7A", fontWeight:600, marginBottom:4}}>{s.label}</div>
+        <div style={{display:"flex", alignItems:"center", gap:8}}>
+          <input type="range" min={s.min} max={s.max} step={s.step||1} value={s.value} onChange={e => s.set(Number(e.target.value))} style={{flex:1, accentColor:s.color}} />
+          <span style={{fontSize:14, fontWeight:700, color:s.color, fontFamily:"'IBM Plex Mono',monospace", minWidth:28, textAlign:"right"}}>{s.display || s.value}</span>
+        </div>
+      </div>)}
+      <div style={{...card(), padding:"12px 14px"}}>
+        <div style={{fontSize:10, color:"#7A7A7A", fontWeight:600, marginBottom:6}}>Cost of Failure</div>
+        <div style={{display:"grid", gridTemplateColumns:"repeat(2,1fr)", gap:4}}>
+          {COST_OF_FAILURE_LEVELS.map((c, i) => <button key={i} onClick={() => setCostLevel(i)} style={{padding:"4px 6px", borderRadius:4, border:`1px solid ${costLevel===i?c.color+"66":"#D6D3CE"}`, background:costLevel===i?c.color+"15":"transparent", cursor:"pointer", fontSize:10, fontWeight:600, color:costLevel===i?c.color:"#999999"}}>{c.label}</button>)}
+        </div>
+      </div>
+    </div>
+
+    {/* Phase build-up table */}
+    <div style={{overflowX:"auto", marginBottom:24}}>
+      <table style={{width:"100%", borderCollapse:"separate", borderSpacing:0}}>
+        <thead><tr>
+          <th style={th}>Phase</th>
+          <th style={{...th, textAlign:"center"}}>Core Strata</th>
+          <th style={{...th, textAlign:"center"}}>FM Strata</th>
+          <th style={{...th, textAlign:"center"}}>Core/Stratum</th>
+          <th style={{...th, textAlign:"center"}}>FM/Mode</th>
+          <th style={{...th, textAlign:"center"}}>Dataset Items</th>
+          <th style={{...th, textAlign:"center"}}>Ann. Units</th>
+          <th style={{...th, width:"20%"}}>Scale</th>
+        </tr></thead>
+        <tbody>
+          {phaseData.map((p, i) => <tr key={p.key}>
+            <td style={{...tdS}}>
+              <div style={{fontSize:12, fontWeight:700, color:p.color}}>{p.label}</div>
+            </td>
+            <td style={{...tdS, textAlign:"center", fontFamily:"'IBM Plex Mono',monospace", fontSize:12, fontWeight:600, color:"#5B8DB8"}}>{p.phHead}</td>
+            <td style={{...tdS, textAlign:"center", fontFamily:"'IBM Plex Mono',monospace", fontSize:12, fontWeight:600, color:"#B8856C"}}>{p.phTail}</td>
+            <td style={{...tdS, textAlign:"center", fontFamily:"'IBM Plex Mono',monospace", fontSize:12, color:"#5F5F5F"}}>{p.headSamples}</td>
+            <td style={{...tdS, textAlign:"center", fontFamily:"'IBM Plex Mono',monospace", fontSize:12, color:"#5F5F5F"}}>{p.tailSamples}</td>
+            <td style={{...tdS, textAlign:"center", fontFamily:"'IBM Plex Mono',monospace", fontSize:13, fontWeight:700, color:p.color}}>{p.items.toLocaleString()}</td>
+            <td style={{...tdS, textAlign:"center", fontFamily:"'IBM Plex Mono',monospace", fontSize:13, fontWeight:700, color:"#7BAF8B"}}>{p.units.toLocaleString()}</td>
+            <td style={{...tdS}}>
+              <div style={{height:12, borderRadius:6, background:"#D6D3CE", overflow:"hidden"}}>
+                <div style={{height:"100%", borderRadius:6, background:p.color, width:Math.max(2, (p.units/maxUnits)*100)+"%", transition:"width 0.3s"}} />
+              </div>
+            </td>
+          </tr>)}
+        </tbody>
+      </table>
+    </div>
+
+    {/* Investment concentration */}
+    <div style={{display:"grid", gridTemplateColumns:"1fr 1fr", gap:16}}>
+      <div style={{...card("#8B9DB533")}}>
+        <div style={{fontSize:13, fontWeight:700, color:"#8B9DB5", marginBottom:8}}>Where Investment Concentrates</div>
+        <p style={{...bodyText, marginBottom:12}}>Pre-Production Validation is typically the largest single investment — it requires the full stratification grid at statistically defensible depth. This phase usually represents 50-70% of total annotation budget.</p>
+        <p style={{...bodyText}}>Regression/Maintenance is the largest cumulative investment over the system's lifetime. Principled deprecation — retiring cases only when a failure class is structurally eliminated — prevents unbounded growth while maintaining safety guarantees.</p>
+      </div>
+      <div style={{...card("#7BAF8B33")}}>
+        <div style={{fontSize:13, fontWeight:700, color:"#7BAF8B", marginBottom:8}}>Where to Be Lean</div>
+        <p style={{...bodyText, marginBottom:12}}>PoC should be deliberately small — its purpose is to validate feasibility, not to build production-grade coverage. Over-investing here means annotating against rubrics that will change.</p>
+        <p style={{...bodyText}}>Production Monitoring can be lean per-cycle because it's sampling-based, though cumulative cost accrues from continuous refresh.</p>
+      </div>
+    </div>
+  </div>;
+}
+
+// ═══════════════════════════════════════════
+// TAB 6: SIZING INTAKE WORKSHEET
+// ═══════════════════════════════════════════
+
+function IntakeTab() {
+  const steps = [
+    { num:1, title:"Use Case Inventory", color:"#5B8DB8",
+      question:"What does the agent do? What are all the distinct capabilities it provides?",
+      output:"# of evaluation task types",
+      outputField:"taskTypes",
+      method:"Map each capability to the 12 task types from the Development Framework. Not every system uses all 12 — a simple FAQ bot might only need 4-5, while a multi-agent workflow agent might need 9-10.",
+      evidence:["List of agent capabilities / feature spec","Product requirements document","Existing user-facing documentation"],
+      pitfall:"Teams over-count by listing features instead of distinct evaluation surfaces. Two features that use the same underlying capability (e.g., two different FAQ domains) share a task type — they differ in intent clusters, not task types.",
+      sourcingNotes:"Low sourcing difficulty — this is a documentation exercise, not a data collection exercise.",
+      exampleRange:"4–10 task types for most production systems" },
+    { num:2, title:"Architecture Inventory", color:"#8B7EB8",
+      question:"How is the system structured? Single agent, multi-agent, tool-augmented? What are the handoff points?",
+      output:"# of complexity tiers + handoff-specific evaluation needs",
+      outputField:"complexityTiers",
+      method:"Map the architecture to complexity tiers. Single-turn responses are tier 1. Multi-turn with memory is tier 2. Tool-augmented is tier 3. Multi-agent orchestration with conditional branching is tier 4. Each handoff point may introduce additional strata for orchestration-specific tasks.",
+      evidence:["System architecture diagram","Agent configuration / routing logic","API integration inventory","Error handling / fallback documentation"],
+      pitfall:"Teams under-count by treating the system as a monolith. Each inter-agent handoff is an evaluation surface. An 8-agent system doesn't need 8× data, but handoff-specific strata can add 20-40%.",
+      sourcingNotes:"Moderate sourcing difficulty — architecture documentation exists but may not cover failure modes at handoff points.",
+      exampleRange:"2–4 complexity tiers; +3–8 handoff-specific strata for multi-agent systems" },
+    { num:3, title:"Intent Clustering Analysis", color:"#C9A96E",
+      question:"What are users trying to do? How are intents distributed between high-frequency (core) and rare (failure mode) categories?",
+      output:"# of intent clusters + core/failure mode distribution",
+      outputField:"intentClusters",
+      method:"Cluster production queries (or projected queries) into intent groups. Measure the distribution: typically 80% of volume concentrates in 3-5 intents (the core). The remaining 20% spreads across many rare categories. Core intents need proportional coverage for reliability; rare intents need minimum floors for safety.",
+      evidence:["Production query logs (if available)","Customer support ticket taxonomy","Product team's intent model","Comparable system benchmarks"],
+      pitfall:"Using product categories instead of user intents. 'Billing' is a product category containing multiple distinct intents (check balance, dispute charge, update payment method). Cluster at the intent level, not the category level.",
+      sourcingNotes:"High sourcing difficulty if no production traffic exists yet. PoC should prioritize discovering this distribution — it's one of the key cold-start unknowns.",
+      exampleRange:"4–8 intent clusters; top 3 typically represent 70-85% of volume" },
+    { num:4, title:"Failure Mode Taxonomy Workshop", color:"#B8856C",
+      question:"What are all the ways this system can fail? Include known failure modes, anticipated failure modes, and categories for unknown-unknowns.",
+      output:"# of failure modes tracked + floor per mode",
+      outputField:"failureModes",
+      method:"Conduct a structured workshop with internal SMEs who handle the current process (or comparable processes). Categorize failures: wrong answer, incomplete answer, hallucination, wrong tool, wrong tone, policy violation, missing escalation, etc. Each distinct failure mode becomes an independent stratum with a minimum sample floor.",
+      evidence:["Internal SME workshop output","Production incident logs","Existing QA / audit findings","Comparable system post-mortems","Regulatory / compliance failure categories"],
+      pitfall:"Listing failures at the wrong granularity. 'Hallucination' is too broad — you need 'fabricated policy,' 'invented exception,' 'unsupported inference' as separate modes because they have different detection methods and different annotator requirements.",
+      sourcingNotes:"The hardest sourcing challenge. Rare failure modes are rare in the wild and hard to construct synthetically. This is where sourcing difficulty scoring matters most.",
+      exampleRange:"10–35 failure modes; floor of 3–12 samples per mode depending on cost of failure" },
+    { num:5, title:"Pilot Labeling (PoC Phase)", color:"#7BAF8B",
+      question:"What do we actually observe when humans try to evaluate this system? What's the inter-annotator agreement? What's the adjudication rate?",
+      output:"Observed IAA + adjudication rate → annotators/item + calibration needs",
+      outputField:"annotatorsPerItem",
+      method:"This is the PoC phase. Run 50-150 items through the annotation pipeline with 3+ annotators per item. Measure agreement rates per task type. Items where annotators disagree reveal rubric gaps and set the adjudication rate baseline. This step discovers parameters — it doesn't just confirm assumptions.",
+      evidence:["PoC annotation results","Inter-annotator agreement scores per task type","Adjudication log with disagreement reasons","Rubric revision history during pilot"],
+      pitfall:"Treating this as a one-time exercise. The pilot should run 2-3 rubric iteration cycles. First-cycle IAA is meaningless — it measures rubric clarity, not annotator quality. By cycle 3, IAA reflects the actual difficulty of the evaluation task.",
+      sourcingNotes:"This is the cold start discovery step from the framework. The calculator's parameters are unknown before this step — PoC exists to discover them.",
+      exampleRange:"50–150 items; expect 2–3 rubric revision cycles; observed IAA typically 0.6–0.85 depending on task type" },
+    { num:6, title:"Data Sourcing Audit", color:"#A69B8D",
+      question:"For each stratum in our sizing model, how hard is it to find or construct representative input data?",
+      output:"Sourcing difficulty score per stratum → timeline and cost multiplier",
+      outputField:"sourcingDifficulty",
+      method:"Score each stratum cluster on a 1-5 sourcing difficulty scale. This doesn't change dataset size — it changes how long and how much it costs to populate each stratum.",
+      evidence:["Production log availability and access","Data governance constraints (from Development Framework)","SME assessment of constructability","Comparable system data availability"],
+      pitfall:"Assuming all strata are equally easy to populate. Core strata can often be sourced from production logs. Failure mode strata (specific failure modes) may require weeks of targeted construction or production traffic mining. This asymmetry is the #1 reason dataset projects blow timelines.",
+      sourcingNotes:"The sourcing audit itself should produce a heat map: which strata are easy (mine from logs), which need construction (SME workshop), and which need governance approval (restricted data).",
+      exampleRange:"Score 1-5 per stratum cluster. 1 = synthetic/abundant, 3 = requires mining + SME validation, 5 = multi-turn + specific artifact + governance hurdles" }
+  ];
+
+  const sourcingLevels = [
+    { score:1, label:"Easy", desc:"Synthetic generation or abundant production logs", color:"#7BAF8B", timeline:"Days" },
+    { score:2, label:"Moderate", desc:"Requires filtering production traffic + SME validation", color:"#94A87C", timeline:"1-2 weeks" },
+    { score:3, label:"Hard", desc:"Rare in logs, needs targeted mining or construction", color:"#C9A96E", timeline:"2-4 weeks" },
+    { score:4, label:"Very Hard", desc:"Restricted data + complex multi-step context required", color:"#C4635F", timeline:"4-8 weeks" },
+    { score:5, label:"Extreme", desc:"Multi-turn + specific artifact + governance hurdles", color:"#A34E4A", timeline:"8+ weeks" }
+  ];
+
+  return <div>
+    <div style={{...card("#7BAF8B33"), marginBottom:24, padding:"18px 22px"}}>
+      <div style={{fontSize:14, fontWeight:700, color:"#1A1A1A", marginBottom:8}}>The Sizing Intake Worksheet</div>
+      <p style={{...bodyText, marginBottom:8}}>This worksheet turns the sizing framework into a repeatable discovery process. Each step produces one or more calculator inputs from evidence — not from guesses. The steps are sequenced from what the client can tell you (steps 1-2) to what you need to discover together (steps 3-4) to what requires hands-on work (steps 5-6).</p>
+      <p style={{...bodyText}}>Steps 1-4 can often be completed in the first engagement workshop. Steps 5-6 are the PoC phase — they produce the empirical parameters that make the sizing model credible.</p>
+    </div>
+
+    {/* Steps */}
+    <div style={{display:"flex", flexDirection:"column", gap:16, marginBottom:28}}>
+      {steps.map(step => <div key={step.num} style={{...card(step.color+"33")}}>
+        <div style={{display:"flex", gap:16}}>
+          {/* Step number */}
+          <div style={{flexShrink:0, width:48, height:48, borderRadius:12, background:step.color+"22", display:"flex", alignItems:"center", justifyContent:"center"}}>
+            <span style={{fontSize:20, fontWeight:700, color:step.color, fontFamily:"'IBM Plex Mono',monospace"}}>{step.num}</span>
+          </div>
+          {/* Content */}
+          <div style={{flex:1}}>
+            <div style={{display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:8, flexWrap:"wrap", gap:8}}>
+              <h3 style={{fontSize:15, fontWeight:700, color:"#1A1A1A", margin:0}}>{step.title}</h3>
+              <span style={{...badge(step.color), fontSize:10}}>→ {step.output}</span>
+            </div>
+
+            <div style={{padding:"10px 14px", borderRadius:8, background:step.color+"08", border:`1px solid ${step.color}22`, marginBottom:12}}>
+              <p style={{fontSize:12, color:"#3A3A3A", lineHeight:1.5, margin:0, fontStyle:"italic"}}>{step.question}</p>
+            </div>
+
+            <div style={{display:"grid", gridTemplateColumns:"1fr 1fr", gap:14, marginBottom:12}}>
+              <div>
+                <div style={{fontSize:10, fontWeight:700, color:step.color, letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:6}}>Method</div>
+                <p style={{fontSize:11, color:"#5F5F5F", lineHeight:1.55, margin:0}}>{step.method}</p>
+              </div>
+              <div>
+                <div style={{fontSize:10, fontWeight:700, color:"#7A7A7A", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:6}}>Evidence Sources</div>
+                {step.evidence.map((e, ei) => <div key={ei} style={{fontSize:11, color:"#5F5F5F", lineHeight:1.5, display:"flex", gap:6, marginBottom:2}}>
+                  <span style={{color:step.color, fontSize:8, marginTop:4, flexShrink:0}}>●</span>{e}
+                </div>)}
+              </div>
+            </div>
+
+            <div style={{display:"grid", gridTemplateColumns:"1fr 1fr 1fr", gap:10}}>
+              <div style={{padding:"8px 10px", borderRadius:6, background:"#F2F1EE"}}>
+                <div style={{fontSize:9, fontWeight:700, color:"#C4635F", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:3}}>Common Pitfall</div>
+                <p style={{fontSize:10, color:"#5F5F5F", lineHeight:1.45, margin:0}}>{step.pitfall}</p>
+              </div>
+              <div style={{padding:"8px 10px", borderRadius:6, background:"#F2F1EE"}}>
+                <div style={{fontSize:9, fontWeight:700, color:"#A69B8D", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:3}}>Sourcing Notes</div>
+                <p style={{fontSize:10, color:"#5F5F5F", lineHeight:1.45, margin:0}}>{step.sourcingNotes}</p>
+              </div>
+              <div style={{padding:"8px 10px", borderRadius:6, background:"#F2F1EE"}}>
+                <div style={{fontSize:9, fontWeight:700, color:"#999999", letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:3}}>Typical Range</div>
+                <p style={{fontSize:10, color:"#5F5F5F", lineHeight:1.45, margin:0}}>{step.exampleRange}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>)}
+    </div>
+
+    {/* Sourcing Difficulty Scale */}
+    <div style={{...sectionLabel}}>Data Sourcing Difficulty Scale</div>
+    <div style={{...card(), marginBottom:20, padding:"16px 22px"}}>
+      <p style={{...bodyText, marginBottom:14}}>Apply this scale per stratum cluster in Step 6. The score doesn't change dataset size — it changes the timeline and cost to populate each stratum. A project with an average sourcing score of 3.5 will take roughly 3× longer than one scoring 1.5, even with identical dataset sizes.</p>
+      <div style={{display:"grid", gridTemplateColumns:"repeat(5,1fr)", gap:8}}>
+        {sourcingLevels.map(l => <div key={l.score} style={{padding:"12px", borderRadius:8, background:l.color+"08", border:`1px solid ${l.color}22`, textAlign:"center"}}>
+          <div style={{fontSize:20, fontWeight:700, color:l.color, fontFamily:"'IBM Plex Mono',monospace", marginBottom:4}}>{l.score}</div>
+          <div style={{fontSize:12, fontWeight:700, color:l.color, marginBottom:4}}>{l.label}</div>
+          <p style={{fontSize:10, color:"#5F5F5F", lineHeight:1.4, margin:"0 0 6px 0"}}>{l.desc}</p>
+          <span style={{...badge(l.color), fontSize:9, padding:"2px 6px"}}>{l.timeline}</span>
+        </div>)}
+      </div>
+    </div>
+
+    {/* PoC output framing */}
+    <div style={{...card("#C9A96E33"), padding:"16px 22px"}}>
+      <div style={{display:"flex", gap:12, alignItems:"flex-start"}}>
+        <span style={{color:"#C9A96E", fontSize:16, marginTop:2}}>⚡</span>
+        <div>
+          <div style={{fontSize:13, fontWeight:700, color:"#1A1A1A", marginBottom:6}}>PoC Output = Calibrated Sizing Model</div>
+          <p style={{...bodyText, marginBottom:8}}>Steps 1-4 produce the initial sizing estimate. Steps 5-6 (the PoC phase) produce the empirical calibration that makes the estimate credible. The expected PoC deliverable is not just "does the approach work?" but a calibrated sizing model with discovered parameters: observed IAA rates, empirical adjudication rates, validated failure mode taxonomy, and sourcing difficulty scores.</p>
+          <p style={{...bodyText}}>This calibrated model — with its parameters grounded in evidence rather than assumptions — is what makes subsequent phase commitments defensible.</p>
+        </div>
+      </div>
+    </div>
+  </div>;
+}
+
+// ═══════════════════════════════════════════
+// MAIN APP
+// ═══════════════════════════════════════════
+
+function App() {
+  const [tab, setTab] = useState("overview");
+  const tabs = [
+    { key:"overview", label:"Framework" },
+    { key:"dimensions", label:"Sizing Dimensions" },
+    { key:"phases", label:"Development Phases" },
+    { key:"calculator", label:"Size Calculator" },
+    { key:"planner", label:"Phase Planner" },
+    { key:"intake", label:"Intake Worksheet" }
+  ];
+
+  return <div style={{minHeight:"100vh", padding:"32px 24px"}}>
+    <div style={{maxWidth:1320, margin:"0 auto 28px"}}>
+      <div style={{display:"flex", alignItems:"center", gap:12, marginBottom:6}}>
+        <div style={{width:4, height:32, borderRadius:2, background:"linear-gradient(180deg,#B8856C,#5B8DB8,#7BAF8B)"}} />
+        <h1 style={{fontSize:24, fontWeight:700, letterSpacing:"-0.02em", background:"linear-gradient(135deg,#2D2D2D,#5F5F5F)", WebkitBackgroundClip:"text", WebkitTextFillColor:"transparent"}}>Golden Dataset Sizing Framework</h1>
+      </div>
+      <p style={{fontSize:13, color:"#7A7A7A", marginLeft:16, maxWidth:700, lineHeight:1.5}}>A parameterized framework for determining golden dataset size requirements across development phases, driven by stratification depth, statistical confidence targets, and annotation economics</p>
+
+      <div style={{display:"flex", gap:2, marginTop:24, borderBottom:"1px solid #D6D3CE", overflowX:"auto"}}>
+        {tabs.map(t => <button key={t.key} onClick={() => setTab(t.key)} style={{padding:"10px 18px", border:"none", cursor:"pointer", fontSize:12, fontWeight:600, borderRadius:"8px 8px 0 0", whiteSpace:"nowrap", background:tab===t.key?"#FFFFFF":"transparent", color:tab===t.key?"#1A1A1A":"#8A8A8A", borderBottom:tab===t.key?"2px solid #5B8DB8":"2px solid transparent"}}>{t.label}</button>)}
+      </div>
+    </div>
+    <div style={{maxWidth:1320, margin:"0 auto"}}>
+      {tab==="overview" && <OverviewTab />}
+      {tab==="dimensions" && <DimensionsTab />}
+      {tab==="phases" && <PhasesTab />}
+      {tab==="calculator" && <CalculatorTab />}
+      {tab==="planner" && <PlannerTab />}
+      {tab==="intake" && <IntakeTab />}
+    </div>
+  </div>;
+}
+
+ReactDOM.render(<App />, document.getElementById("root"));
+</script>
+</body>
+</html>
